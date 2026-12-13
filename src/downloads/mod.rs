@@ -16,6 +16,7 @@ pub mod android;
 
 use std::cell::Cell;
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 use anyhow::{anyhow, Result};
@@ -114,6 +115,16 @@ struct List(Vec<Download>);
 
 thread_local! {
     static LOADED: Cell<bool> = const { Cell::new(false) };
+}
+
+static SYNCING: AtomicBool = AtomicBool::new(false);
+
+struct SyncGuard;
+
+impl Drop for SyncGuard {
+    fn drop(&mut self) {
+        SYNCING.store(false, Ordering::Release);
+    }
 }
 
 /// The folder downloads go to, which Android names (`Downloads.dir`); unset elsewhere.
@@ -477,10 +488,29 @@ pub fn remove(id: Uuid) {
     change(|downloads| downloads.retain(|other| other.id != id));
 }
 
+/// Whether any download has offline progress waiting to be told to the server.
+pub fn has_unsent() -> bool {
+    list().with_untracked(|list| list.0.iter().any(|download| download.unsent.is_some()))
+}
+
+/// Records final stop progress unconditionally, ignoring the sub-second throttle.
+pub fn unsent_final(id: Uuid, position_ms: f64) {
+    record_unsent(id, position_ms, true);
+}
+
 /// The server could not be told where `id` was left (offline): kept, for [`sync`]. Nothing for
 /// what is not downloaded.
 pub fn unsent(id: Uuid, position_ms: f64) {
-    if list().with_untracked(|list| list.0.iter().any(|download| download.id == id)) {
+    record_unsent(id, position_ms, false);
+}
+
+fn record_unsent(id: Uuid, position_ms: f64, force: bool) {
+    let should_save = list().with_untracked(|list| {
+        list.0.iter().find(|download| download.id == id).is_some_and(|download| {
+            force || !download.unsent.is_some_and(|prev| (prev - position_ms).abs() < 1000.0)
+        })
+    });
+    if should_save {
         change(|downloads| {
             if let Some(download) = downloads.iter_mut().find(|download| download.id == id) {
                 download.unsent = Some(position_ms);
@@ -503,6 +533,10 @@ pub fn sent(id: Uuid) {
 /// Tells `server` where the downloads of its user were left while it could not be told: as a
 /// playback that started and stopped there, which sets the position and whether it is watched.
 pub async fn sync(server: Arc<JellyfinServer>) {
+    if SYNCING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let _sync_guard = SyncGuard;
     let unsent: Vec<(Uuid, Uuid, f64)> = list().with_untracked(|list| {
         list.0
             .iter()
@@ -627,5 +661,35 @@ mod tests {
         cfg.environment.idiom = Idiom::Desktop;
         let mut app = Headless::start(cfg).unwrap();
         assert!(app.wait_for("season-ok").is_ok());
+    }
+
+    #[test]
+    fn unsent_throttles_sub_second_updates() {
+        use nsh_core::platform::{Idiom, Os};
+        use nsh_core::prelude::{IntoElement, component, text};
+        use nsh_engine::EngineConfig;
+        use nsh_testing::{Headless, windowed_root};
+
+        #[component]
+        fn Dummy() -> impl IntoElement {
+            let id = Uuid::new_v4();
+            let mut dl = dummy_download(id, State::Done);
+            dl.unsent = Some(10_000.0);
+            super::list().set(List(vec![dl]));
+            unsent(id, 10_500.0);
+            let after_small = of(id).unwrap().unsent;
+            unsent(id, 11_200.0);
+            let after_large = of(id).unwrap().unsent;
+            unsent_final(id, 11_450.0);
+            let after_final = of(id).unwrap().unsent;
+            let ok = after_small == Some(10_000.0) && after_large == Some(11_200.0) && after_final == Some(11_450.0);
+            text(if ok { "throttled-ok" } else { "throttled-fail" })
+        }
+
+        let mut cfg = EngineConfig::new(windowed_root::<Dummy>());
+        cfg.environment.os = Os::Web;
+        cfg.environment.idiom = Idiom::Desktop;
+        let mut app = Headless::start(cfg).unwrap();
+        assert!(app.wait_for("throttled-ok").is_ok());
     }
 }
