@@ -103,6 +103,13 @@ impl NativeComponent for Exo {
                 let rate = value.and_then(JsonValue::as_f64).unwrap_or(1.0);
                 self.call(env, "setRate", "(D)V", &[JValue::Double(rate)]);
             }
+            "aspectMode" => {
+                let mode = value.and_then(JsonValue::as_str).unwrap_or("fit");
+                if let Ok(mode) = env.new_string(mode) {
+                    let mode = JObject::from(mode);
+                    self.call(env, "setAspectMode", "(Ljava/lang/String;)V", &[JValue::Object(&mode)]);
+                }
+            }
             _ => {}
         }
     }

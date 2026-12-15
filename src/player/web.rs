@@ -14,7 +14,7 @@ use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::{JsFuture, spawn_local};
 use web_sys::{HtmlTrackElement, HtmlVideoElement, TextTrackMode};
 
-use super::engine::SubtitleTrack;
+use super::engine::{AspectMode, SubtitleTrack};
 use super::shaka;
 
 /// The test id of the view the `<video>` goes into.
@@ -272,6 +272,17 @@ impl WebVideo {
 
     pub fn set_rate(&self, rate: f64) {
         self.video.set_playback_rate(rate);
+    }
+
+    pub fn set_aspect_mode(&self, mode: AspectMode) {
+        let style = self.video.style();
+        let _ = style.set_property("object-fit", mode.web_object_fit());
+        let transform = mode.web_transform();
+        if transform.is_empty() {
+            let _ = style.remove_property("transform");
+        } else {
+            let _ = style.set_property("transform", transform);
+        }
     }
 
     /// The page in full screen, or back (the whole page: the controls are the app's, over the

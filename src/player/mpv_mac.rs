@@ -20,6 +20,8 @@ use nsh_platform_macos::objc2_app_kit::NSView;
 use nsh_platform_macos::{ComponentContext, Components, NativeComponent};
 use serde_json::json;
 
+use crate::player::engine::AspectMode;
+
 /// The name the player page draws the video with.
 pub const NAME: &str = "remux.mpv";
 
@@ -131,6 +133,7 @@ struct Mpv {
     rate: f64,
     volume: f64,
     muted: bool,
+    aspect: AspectMode,
 }
 
 /// The app's window into full screen, or out of it (the player's button and `f`).
@@ -152,7 +155,7 @@ impl Mpv {
             // No player in this build: an empty view, and the player page says why.
             context.emit("state", json!({ "error": "This build has no video player (the mpv framework is missing)" }));
             let mtm = nsh_platform_macos::objc2::MainThreadMarker::new().expect("components are made on the main thread");
-            return Self { bridge: None, view: NSView::new(mtm), alive, rate: 1.0, volume: 1.0, muted: false };
+            return Self { bridge: None, view: NSView::new(mtm), alive, rate: 1.0, volume: 1.0, muted: false, aspect: AspectMode::Fit };
         };
         // SAFETY: `remux_mpv_view` returns the framework's view, retained once more for us.
         let view = unsafe { Retained::from_raw((bridge.view)().cast::<NSView>()) }.expect("the mpv framework gives its view");
@@ -173,7 +176,13 @@ impl Mpv {
             }
         });
         unsafe { (bridge.keep_awake)(true) };
-        Self { bridge: Some(bridge), view, alive, rate: 1.0, volume: 1.0, muted: false }
+        if let Some(property) = bridge.property {
+            for (name, value) in crate::player::mpv_config::load_user_mpv_conf() {
+                let (name, value) = (c_string(&name), c_string(&value));
+                unsafe { property(name.as_ptr(), value.as_ptr()) };
+            }
+        }
+        Self { bridge: Some(bridge), view, alive, rate: 1.0, volume: 1.0, muted: false, aspect: AspectMode::Fit }
     }
 }
 
@@ -228,6 +237,13 @@ impl NativeComponent for Mpv {
                     .unwrap_or_default();
                 let (url, subtitles) = (c_string(url), c_string(&subtitles));
                 unsafe { (bridge.load)(url.as_ptr(), start, self.volume, self.muted, self.rate, subtitles.as_ptr()) };
+                if let Some(property) = bridge.property {
+                    let (panscan, zoom) = self.aspect.mpv_props();
+                    for (k, v) in [("panscan", panscan), ("video-zoom", zoom)] {
+                        let (name, value) = (c_string(k), c_string(v));
+                        unsafe { property(name.as_ptr(), value.as_ptr()) };
+                    }
+                }
             }
             "paused" => unsafe { (bridge.pause)(value.and_then(JsonValue::as_bool).unwrap_or(false)) },
             "subtitle" => unsafe { (bridge.subtitle)(value.and_then(JsonValue::as_i64).unwrap_or(-1)) },
@@ -258,6 +274,15 @@ impl NativeComponent for Mpv {
             "rate" => {
                 self.rate = value.and_then(JsonValue::as_f64).unwrap_or(1.0).clamp(0.25, 4.0);
                 unsafe { (bridge.rate)(self.rate) };
+            }
+            "aspectMode" => {
+                self.aspect = AspectMode::from_prop(value.and_then(JsonValue::as_str).unwrap_or("fit"));
+                let Some(property) = bridge.property else { return };
+                let (panscan, zoom) = self.aspect.mpv_props();
+                for (k, v) in [("panscan", panscan), ("video-zoom", zoom)] {
+                    let (name, value) = (c_string(k), c_string(v));
+                    unsafe { property(name.as_ptr(), value.as_ptr()) };
+                }
             }
             _ => {}
         }

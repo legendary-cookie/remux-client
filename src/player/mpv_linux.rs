@@ -21,6 +21,8 @@ use gtk::glib;
 use gtk::prelude::*;
 use serde_json::json;
 
+use crate::player::engine::AspectMode;
+
 /// The name the player page draws the video with (the Mac's too).
 pub const NAME: &str = "remux.mpv";
 
@@ -295,6 +297,9 @@ impl Player {
             if crate::ui::tokens::game_mode() {
                 (api.set_option_string)(mpv, c"sub-font-size".as_ptr(), c"43".as_ptr());
             }
+            for (name, value) in crate::player::mpv_config::load_user_mpv_conf() {
+                (api.set_option_string)(mpv, c(&name).as_ptr(), c(&value).as_ptr());
+            }
             if (api.initialize)(mpv) < 0 {
                 (api.terminate_destroy)(mpv);
                 return None;
@@ -478,6 +483,7 @@ struct Mpv {
     rate: f64,
     volume: f64,
     muted: bool,
+    aspect: AspectMode,
 }
 
 impl Mpv {
@@ -492,7 +498,7 @@ impl Mpv {
         area.set_can_target(false);
         let Some(player) = api().and_then(Player::new).map(Rc::new) else {
             context.emit("state", json!({ "error": "This system has no video player: install mpv's library (libmpv2)" }));
-            return Self { area, player: None, rate: 1.0, volume: 1.0, muted: false };
+            return Self { area, player: None, rate: 1.0, volume: 1.0, muted: false, aspect: AspectMode::Fit };
         };
         // The render context once the area has its OpenGL context; mpv draws into the area's
         // framebuffer when it renders.
@@ -594,7 +600,7 @@ impl Mpv {
                 glib::ControlFlow::Continue
             });
         }
-        Self { area, player: Some(player), rate: 1.0, volume: 1.0, muted: false }
+        Self { area, player: Some(player), rate: 1.0, volume: 1.0, muted: false, aspect: AspectMode::Fit }
     }
 }
 
@@ -629,6 +635,9 @@ impl NativeComponent for Mpv {
                 player.set("volume", &format!("{}", (self.volume * 100.0).round()));
                 player.set("mute", if self.muted { "yes" } else { "no" });
                 player.set("speed", &self.rate.to_string());
+                let (panscan, zoom) = self.aspect.mpv_props();
+                player.set("panscan", panscan);
+                player.set("video-zoom", zoom);
                 // Where to start, for the next file (a property, as `loadfile`'s arguments differ
                 // between mpv's versions); none for a live stream, whose start may not be in its
                 // playlist yet.
@@ -666,6 +675,12 @@ impl NativeComponent for Mpv {
             "muted" => {
                 self.muted = value.and_then(JsonValue::as_bool).unwrap_or(false);
                 player.set("mute", if self.muted { "yes" } else { "no" });
+            }
+            "aspectMode" => {
+                self.aspect = AspectMode::from_prop(value.and_then(JsonValue::as_str).unwrap_or("fit"));
+                let (panscan, zoom) = self.aspect.mpv_props();
+                player.set("panscan", panscan);
+                player.set("video-zoom", zoom);
             }
             _ => {}
         }

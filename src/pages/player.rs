@@ -26,7 +26,8 @@ use crate::capabilities::Capabilities;
 use crate::hooks::server;
 use crate::media::{Media, MediaSource, MediaStreamType, MediaType};
 use crate::player::api::{self as player_api, Stage};
-use crate::player::engine::{StreamKind, SubtitleTrack};
+use crate::player::engine::{AspectMode, StreamKind, SubtitleTrack};
+use crate::player::external;
 use crate::player::failover::{self, DEFAULT_MAX_FAILOVER_ATTEMPTS, FailoverNext, FailoverSession};
 use crate::player::reporter::Reporter;
 use crate::player::selector::{self, DeviceCapabilityProfile, EngineDecision};
@@ -496,14 +497,69 @@ fn player(request: Request) -> impl IntoElement {
                 let request = Request { start_ms: resume_at.with(|at| *at), ..request.clone() };
                 untracked(move || playback(item, resolved, active_source, engine_decision, request, device, playing_server, resume_at).into_element())
             }
-            (_, Some(error)) => failure(format!("Could not play it: {error}"), failed_request.clone(), None).into_element(),
+            (_, Some(error)) => {
+                let external_target = failed_request.source.as_ref().map(|src| {
+                    (
+                        server().direct_stream_url(failed_request.media.id, src.id).to_string(),
+                        failed_request.media.title.clone(),
+                    )
+                });
+                failure(format!("Could not play it: {error}"), failed_request.clone(), None, external_target).into_element()
+            }
             _ => view().flex_1().items_center().justify_center().child(ui::spinner()).into_element(),
         }))
 }
 
 /// What shows when it cannot play: why, a way to try again (from where it was), another version
-/// where there is a way to choose one (Remux), and a way out.
-fn failure(message: impl IntoReactive<SharedString>, retry: Request, other_version: Option<Rc<dyn Fn()>>) -> impl IntoElement {
+/// where there is a way to choose one (Remux), an external player escape hatch when a stream URL
+/// is available, and a way out.
+fn failure(
+    message: impl IntoReactive<SharedString>,
+    retry: Request,
+    other_version: Option<Rc<dyn Fn()>>,
+    external_target: Option<(String, String)>,
+) -> impl IntoElement {
+    let launch_error = signal(None::<String>);
+    let external_section = external_target.and_then(|(url, title)| {
+        external::validate_stream_url(&url)?;
+        let players = external::available_on_current();
+        if players.is_empty() {
+            return None;
+        }
+        let buttons: Vec<AnyElement> = players
+            .into_iter()
+            .map(|player| {
+                let url = url.clone();
+                let title = title.clone();
+                ui::text_button(ui::Variant::Secondary, ui::Size::Regular, Phosphor::Play, player.label(), move || {
+                    match external::launch_external(player, &url, Some(&title)) {
+                        Ok(()) => launch_error.set(None),
+                        Err(err) => {
+                            log::warn!("external player {} launch failed: {err}", player.label());
+                            launch_error.set(Some(err));
+                        }
+                    }
+                })
+                .into_element()
+            })
+            .collect();
+        Some(
+            view()
+                .items_center()
+                .gap_2()
+                .pt_2()
+                .child(text("Open in external player").text_sm().text_color(theme().muted_foreground))
+                .child(view().flex_row().flex_wrap().justify_center().gap_2().children(buttons))
+                .child(when(
+                    move || launch_error.with(Option::is_some),
+                    move || {
+                        text(move || SharedString::from(launch_error.get().unwrap_or_default()))
+                            .text_xs()
+                            .text_color(theme().muted_foreground)
+                    },
+                )),
+        )
+    });
     view()
         .test_id("player-failure")
         .absolute()
@@ -522,6 +578,7 @@ fn failure(message: impl IntoReactive<SharedString>, retry: Request, other_versi
                 .child(other_version.map(|other| ui::text_button(ui::Variant::Secondary, ui::Size::Regular, Phosphor::FilmStrip, "Other version", move || other())))
                 .child(ui::text_button(ui::Variant::Secondary, ui::Size::Regular, Phosphor::X, "Close", stop)),
         )
+        .child(external_section)
 }
 
 fn playback(
@@ -577,6 +634,7 @@ fn playback(
     let ended = signal(false);
     let seeking = signal(false);
     let rate = signal(1.0f64);
+    let aspect = signal(AspectMode::Fit);
     // The web's: a phone and a TV have keys for the volume.
     let kept = global::<WebVolume>().get_untracked();
     let volume = signal(kept.level);
@@ -625,7 +683,7 @@ fn playback(
     // own; for the others (ExoPlayer, the web's `<video>`, which can't) the app reads the WebVTT
     // itself and shows what is due at the film's moment less the delay.
     let delay = signal(0.0f64);
-    let mpv_draws = cfg!(all(not(target_arch = "wasm32"), any(target_os = "macos", target_os = "linux")));
+    let mpv_draws = cfg!(all(not(target_arch = "wasm32"), any(target_os = "macos", target_os = "linux", target_os = "windows")));
     let subtitle_urls: Rc<Vec<(i64, String)>> =
         Rc::new(resolved.subtitle_tracks.iter().filter(|track| !track.url.is_empty()).map(|track| (track.index, track.url.clone())).collect());
     let read_cues = signal(None::<(i64, Rc<Vec<crate::player::cues::Cue>>)>);
@@ -1134,6 +1192,7 @@ fn playback(
                 return;
             };
             video.load(url.clone(), hls, start_ms, &tracks, shown, web_start_paused);
+            video.set_aspect_mode(aspect.get_untracked());
             let video = Rc::new(video);
             video.on_cues(move |text| cues.set(text));
             *closing.borrow_mut() = Some(video.clone());
@@ -1173,6 +1232,10 @@ fn playback(
         effect(move || {
             let speed = rate.get();
             untracked(|| web().map(|video| video.set_rate(speed)));
+        });
+        effect(move || {
+            let mode = aspect.get();
+            untracked(|| web().map(|video| video.set_aspect_mode(mode)));
         });
         effect(move || {
             let (level, silent) = (volume.get(), muted.get());
@@ -1248,6 +1311,11 @@ fn playback(
                 "l" | "L" => seek_by(10.0),
                 "m" | "M" => muted.update(|muted| *muted = !*muted),
                 "i" | "I" => stats_open.update(|open| *open = !*open),
+                "z" | "Z" => {
+                    let next = aspect.get_untracked().next();
+                    aspect.set(next);
+                    show_toast(format!("Aspect: {}", next.label()));
+                }
                 "n" | "N" => {
                     if let Some(episode) = untracked(|| next_for_key.get()).flatten() {
                         play(episode);
@@ -1450,9 +1518,9 @@ fn playback(
             #[cfg(target_arch = "wasm32")]
             None => view().test_id(crate::player::web::HOST).absolute().inset_0().into_element(),
             #[cfg(not(target_arch = "wasm32"))]
-            // ExoPlayer on Android, mpv on a Mac and on Linux (`player/exo.rs`, `player/mpv_mac.rs`,
-            // `player/mpv_linux.rs`).
-            None => native(if cfg!(any(target_os = "macos", target_os = "linux")) { "remux.mpv" } else { "remux.exo" })
+            // ExoPlayer on Android, mpv on macOS, Linux, and Windows (`player/exo.rs`,
+            // `player/mpv_mac.rs`, `player/mpv_linux.rs`, `player/mpv_win.rs`).
+            None => native(if cfg!(any(target_os = "macos", target_os = "linux", target_os = "windows")) { "remux.mpv" } else { "remux.exo" })
                 .element_ref(&video_ref)
                 .absolute()
                 .inset_0()
@@ -1461,6 +1529,7 @@ fn playback(
                 .prop("subtitle", move || json!(subtitle.get().unwrap_or(-1)))
                 .prop("audio", move || json!(current_audio.get().unwrap_or(-1)))
                 .prop("rate", move || json!(rate.get()))
+                .prop("aspectMode", move || json!(aspect.get().prop_value()))
                 // mpv's (a Mac): a phone and a TV have keys for the volume.
                 .prop("volume", move || json!(volume.get()))
                 .prop("muted", move || json!(muted.get()))
@@ -1533,9 +1602,11 @@ fn playback(
         // The controls: the title and a way out above, playing and the time below.
         .child(when(
             move || controls.get(),
-            move || {
-                let title = title.clone();
-                let toggle = toggle.clone();
+            {
+                let controls_title = title.clone();
+                move || {
+                    let title = controls_title.clone();
+                    let toggle = toggle.clone();
                 view()
                     .absolute()
                     .inset_0()
@@ -1626,6 +1697,7 @@ fn playback(
                                 seek_bar(position, duration, buffered, seeking, seek_to, seek_stop, show_controls).into_element()
                             }),
                     )
+                }
             },
         ))
         // The corner: "Up next" near the end, else the skip of what plays now; also with the
@@ -1650,9 +1722,16 @@ fn playback(
             move || failed.get().is_some(),
             {
                 let resume = resume.clone();
+                let external_url = resolved.url.clone();
+                let external_title = title.clone();
                 move || {
                     let other: Option<Rc<dyn Fn()>> = (!live).then(|| Rc::new(move || options_open.set(true)) as Rc<dyn Fn()>);
-                    failure(move || SharedString::from(format!("Could not play it: {}", failed.get().unwrap_or_default())), resume(), other)
+                    failure(
+                        move || SharedString::from(format!("Could not play it: {}", failed.get().unwrap_or_default())),
+                        resume(),
+                        other,
+                        Some((external_url.clone(), external_title.clone())),
+                    )
                 }
             },
         ))
@@ -1687,7 +1766,7 @@ fn playback(
             }
             view().gap_3().child(tracks).child(subtitle_adjustments(delay, can_sync.clone())).into_element()
         }))
-        .child(options_sheet(options_open, stats_open, rate, item.clone(), resolved.source_id, resume.clone()))
+        .child(options_sheet(options_open, stats_open, rate, aspect, item.clone(), resolved.source_id, resume.clone()))
 }
 
 /// Under the subtitles to pick: their size (the setting, as Settings has it) and their sync (this
@@ -1907,6 +1986,7 @@ fn options_sheet(
     open: Signal<bool>,
     stats_open: Signal<bool>,
     rate: Signal<f64>,
+    aspect: Signal<AspectMode>,
     item: Media,
     playing: uuid::Uuid,
     resume: impl Fn() -> Request + Clone + 'static,
@@ -1937,11 +2017,19 @@ fn options_sheet(
                     })
                     .collect(),
             ))
-            .child(ui::menu_group(vec![ui::switch_row(
-                "Stats for Nerds",
-                move || stats_open.get(),
-                move |on| stats_open.set(on),
-            )]))
+            .child(ui::menu_group(vec![
+                ui::menu_row(
+                    Some(Phosphor::CornersOut),
+                    move || SharedString::from(format!("Aspect: {}", aspect.get().label())),
+                    false,
+                    move || aspect.update(|mode| *mode = mode.next()),
+                ),
+                ui::switch_row(
+                    "Stats for Nerds",
+                    move || stats_open.get(),
+                    move |on| stats_open.set(on),
+                ),
+            ]))
             .child(dynamic(move || {
                 let list = versions.get().unwrap_or_default();
                 if list.len() < 2 {
@@ -2018,7 +2106,7 @@ fn stats_engine_name(casting: bool) -> &'static str {
         "Chromecast"
     } else if cfg!(target_arch = "wasm32") {
         "Shaka"
-    } else if cfg!(any(target_os = "macos", target_os = "linux")) {
+    } else if cfg!(any(target_os = "macos", target_os = "linux", target_os = "windows")) {
         "mpv"
     } else {
         "ExoPlayer"

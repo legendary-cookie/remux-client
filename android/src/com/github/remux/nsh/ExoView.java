@@ -49,10 +49,15 @@ import java.util.List;
  */
 public final class ExoView extends FrameLayout {
     private static final String TAG = "Remux";
+    private static final int RESIZE_MODE_FIT = 0;
+    private static final int RESIZE_MODE_FILL = 3;
+    private static final int RESIZE_MODE_ZOOM = 4;
+
     private final Handler main = new Handler(Looper.getMainLooper());
     private final SurfaceView surface;
     private ExoPlayer player;
     private float aspect = 16f / 9f;
+    private int resizeMode = RESIZE_MODE_FIT;
 
     private volatile String state = "{}";
     private String error = "";
@@ -90,18 +95,47 @@ public final class ExoView extends FrameLayout {
         tick();
     }
 
-    /** The surface as large as fits, at the picture's proportions, in the middle. */
+    /** The surface sized according to the active resize mode, centered in the viewport. */
     @Override
     protected void onLayout(boolean changed, int left, int top, int right, int bottom) {
         int width = right - left, height = bottom - top;
-        int w = width, h = Math.round(width / aspect);
-        if (h > height) {
+        int w;
+        int h;
+        if (resizeMode == RESIZE_MODE_FILL) {
+            w = width;
             h = height;
-            w = Math.round(height * aspect);
+        } else if (resizeMode == RESIZE_MODE_ZOOM) {
+            w = width;
+            h = Math.round(width / aspect);
+            if (h < height) {
+                h = height;
+                w = Math.round(height * aspect);
+            }
+        } else {
+            w = width;
+            h = Math.round(width / aspect);
+            if (h > height) {
+                h = height;
+                w = Math.round(height * aspect);
+            }
         }
         int x = (width - w) / 2, y = (height - h) / 2;
         surface.layout(x, y, x + w, y + h);
         pictures.layout(x, y, x + w, y + h);
+    }
+
+    /** Maps `aspectMode` prop values: `fit` -> RESIZE_MODE_FIT, `fill` -> RESIZE_MODE_ZOOM, `zoom` -> RESIZE_MODE_FILL. */
+    public void setAspectMode(String mode) {
+        int next = RESIZE_MODE_FIT;
+        if ("fill".equals(mode)) {
+            next = RESIZE_MODE_ZOOM;
+        } else if ("zoom".equals(mode)) {
+            next = RESIZE_MODE_FILL;
+        }
+        if (next != resizeMode) {
+            resizeMode = next;
+            requestLayout();
+        }
     }
 
     private ExoPlayer exo() {

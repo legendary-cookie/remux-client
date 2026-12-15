@@ -12,6 +12,8 @@ use nsh_platform_windows as platform;
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 fn main() -> impl std::process::Termination {
     env_logger::init();
+    #[cfg(target_os = "windows")]
+    platform::set_components(nsh_app_remux::__nsh_native_components_windows);
     platform::run_app(
         platform::AppSource::Rust(platform::Root::of::<nsh_app_remux::App>()),
         platform::AppOptions {
