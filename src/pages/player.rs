@@ -28,13 +28,15 @@ use crate::capabilities::Capabilities;
 use crate::hooks::server;
 use crate::media::{Media, MediaSource, MediaStreamType, MediaType};
 use crate::player::api::{self as player_api, Stage};
+use crate::player::chapters::{self, Chapter, TrickplayInfo};
 use crate::player::engine::{AspectMode, StreamKind, SubtitleTrack};
 use crate::player::external;
 use crate::player::failover::{self, DEFAULT_MAX_FAILOVER_ATTEMPTS, FailoverNext, FailoverSession};
 use crate::player::reporter::Reporter;
 use crate::player::selector::{self, DeviceCapabilityProfile, EngineDecision};
 use crate::player::stream::{self, ResolvedStream, Segment, SegmentKind};
-use crate::ui::{self, Apply, tokens::{glass, is_tv, motion, scrim, track}};
+use crate::server::RemoteSubtitle;
+use crate::ui::{self, Apply, tokens::{glass, is_tv, motion, positive, rating_star, scrim, track}};
 
 /// The web's volume, kept from one video to the next (Remux remembered it).
 #[derive(Clone, Copy, PartialEq)]
@@ -103,13 +105,18 @@ fn invalidate_playback_intent() -> u64 {
     begin_playback_intent()
 }
 
-/// Monotonic attempt counter + claimed-attempt set so resolve and playback error handlers cannot
-/// both advance the failover cursor for the same `Request`.
+/// Monotonic attempt counter + active attempt + claimed-attempt set so resolve, playback error,
+/// and async remote-subtitle download handlers stay strictly scoped to the active playback attempt.
 static NEXT_ATTEMPT_ID: AtomicU64 = AtomicU64::new(1);
+static ACTIVE_ATTEMPT_ID: AtomicU64 = AtomicU64::new(0);
 static CLAIMED_FAILOVER_ATTEMPTS: LazyLock<Mutex<HashSet<u64>>> = LazyLock::new(Default::default);
 
 fn next_attempt_id() -> u64 {
     NEXT_ATTEMPT_ID.fetch_add(1, Ordering::SeqCst)
+}
+
+fn is_attempt_active(attempt_id: u64) -> bool {
+    ACTIVE_ATTEMPT_ID.load(Ordering::SeqCst) == attempt_id
 }
 
 fn try_claim_failover_attempt(attempt_id: u64) -> bool {
@@ -344,6 +351,8 @@ pub enum MediaKeyAction {
     ToggleStats,
     CycleAspect,
     SkipSegment,
+    PrevChapter,
+    NextChapter,
     ShowShortcuts,
 }
 
@@ -451,6 +460,8 @@ pub fn map_media_key(key: &str, live: bool) -> Option<MediaKeyAction> {
         "Info" | "i" | "I" => Some(MediaKeyAction::ToggleStats),
         "z" | "Z" => Some(MediaKeyAction::CycleAspect),
         "s" | "S" => (!live).then_some(MediaKeyAction::SkipSegment),
+        "[" => (!live).then_some(MediaKeyAction::PrevChapter),
+        "]" => (!live).then_some(MediaKeyAction::NextChapter),
         "?" => Some(MediaKeyAction::ShowShortcuts),
         _ => None,
     }
@@ -459,6 +470,7 @@ pub fn map_media_key(key: &str, live: bool) -> Option<MediaKeyAction> {
 fn start_internal(mut request: Request) {
     invalidate_playback_intent();
     request.attempt_id = next_attempt_id();
+    ACTIVE_ATTEMPT_ID.store(request.attempt_id, Ordering::SeqCst);
     // Music and video do not play together.
     crate::music::pause();
     crate::tv_focus::played();
@@ -512,6 +524,7 @@ pub fn play_source_with_queue(media: Media, source: MediaSource, queue: Vec<Medi
 /// Closes the player when it is open (music starts).
 pub fn close() {
     invalidate_playback_intent();
+    ACTIVE_ATTEMPT_ID.store(0, Ordering::SeqCst);
     cancel_failover();
     PLAYER_OPEN.store(false, Ordering::Relaxed);
     #[cfg(target_os = "linux")]
@@ -523,6 +536,7 @@ pub fn close() {
 
 fn stop() {
     invalidate_playback_intent();
+    ACTIVE_ATTEMPT_ID.store(0, Ordering::SeqCst);
     cancel_failover();
     PLAYER_OPEN.store(false, Ordering::Relaxed);
     #[cfg(target_os = "linux")]
@@ -611,7 +625,7 @@ fn player(request: Request) -> impl IntoElement {
             if device.is_none() && !asked.transcode && asked.source.is_none() {
                 if let Some((item, mut local)) = crate::downloads::playable(item_id) {
                     local.audio = asked.audio.or(local.audio);
-                    return Ok::<_, String>((item, Rc::new(local), None::<MediaSource>, None::<EngineDecision>, device, server));
+                    return Ok::<_, String>((item, Rc::new(local), None::<MediaSource>, None::<EngineDecision>, device, server, true));
                 }
             }
             let item = server.media_details(item_id).await.map_err(|error| error.to_string())?.ok_or("not found")?;
@@ -647,7 +661,7 @@ fn player(request: Request) -> impl IntoElement {
             let resolved = stream::resolve(&server, &item, source.as_ref(), &capabilities, effective_audio, asked.burned, asked.transcode)
                 .await
                 .map_err(|error| error.to_string())?;
-            Ok::<_, String>((item, Rc::new(resolved), source, engine_decision, device, server))
+            Ok::<_, String>((item, Rc::new(resolved), source, engine_decision, device, server, false))
         }
     });
     // Where it was, when the place it plays changes.
@@ -679,9 +693,22 @@ fn player(request: Request) -> impl IntoElement {
         .inset_0()
         .bg(theme().background)
         .child(dynamic(move || match (stream.get(), stream.error()) {
-            (Some((item, resolved, active_source, engine_decision, device, playing_server)), _) => {
+            (Some((item, resolved, active_source, engine_decision, device, playing_server, is_local_download)), _) => {
                 let request = Request { start_ms: resume_at.with(|at| *at), ..request.clone() };
-                untracked(move || playback(item, resolved, active_source, engine_decision, request, device, playing_server, resume_at).into_element())
+                untracked(move || {
+                    playback(
+                        item,
+                        resolved,
+                        active_source,
+                        engine_decision,
+                        request,
+                        device,
+                        playing_server,
+                        resume_at,
+                        is_local_download,
+                    )
+                    .into_element()
+                })
             }
             (_, Some(error)) => {
                 let external_target = failed_request.source.as_ref().map(|src| {
@@ -796,6 +823,7 @@ fn failure(
         .child(external_section)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn playback(
     item: Media,
     resolved: Rc<ResolvedStream>,
@@ -805,9 +833,13 @@ fn playback(
     device: Option<crate::cast::Device>,
     playing_server: std::sync::Arc<crate::server::JellyfinServer>,
     resume_at: Stored<Option<f64>>,
+    is_local_download: bool,
 ) -> impl IntoElement {
     let start_ms = request.start_ms.unwrap_or_else(|| item.resume_ms());
     let live = item.is_live();
+    let mount_intent = PLAYBACK_INTENT.load(Ordering::SeqCst);
+    let mount_attempt_id = request.attempt_id;
+    let is_local_download = is_local_download || resolved.url.starts_with("file://");
     // The Chromecast, when it plays there (the session with it ends with the player).
     let casting = device.clone();
     let cast_engine = stored(device.as_ref().map(|device| Rc::new(crate::cast::CastEngine::connect(device))));
@@ -876,14 +908,24 @@ fn playback(
         resolved.subtitle
     });
     let subtitle = signal(initial_subtitle);
-    // What to play, as `ExoView.load` reads it: the stream, where to start, the WebVTT subtitles the
-    // server makes, and the tracks of the file in their order.
+    // Origin-bound user custom HTTP headers (only attached when `resolved.url` matches
+    // `custom_headers_origin`). Passed to desktop `mpv` as `[[name, value], ...]`.
+    let mpv_headers: Vec<(String, String)> = url::Url::parse(&resolved.url)
+        .ok()
+        .map(|parsed| {
+            let s = untracked(crate::settings::settings);
+            crate::sdks::headers_for_origin(&parsed, s.custom_headers_origin.as_deref(), &s.custom_headers)
+        })
+        .unwrap_or_default();
+    // What to play, as `ExoView.load` / `mpv` read it: the stream, where to start, origin-scoped
+    // HTTP headers, the external subtitles the server makes, and the tracks of the file in order.
     let source = json!({
         "url": resolved.url,
         "startMs": start_ms,
         "dolbyVision": resolved.dolby_vision,
         "passthrough": !crate::settings::settings().passthrough_off,
         "hls": resolved.is_playlist(),
+        "headers": mpv_headers,
         "subtitles": resolved.subtitle_tracks.iter().filter(|track| !track.url.is_empty()).map(|track| json!({
             "index": track.index, "label": track.label, "language": track.language, "url": track.url,
         })).collect::<Vec<_>>(),
@@ -942,7 +984,56 @@ fn playback(
     let audio_open = signal(false);
     let (audio_chosen, subtitle_chosen) = (element_ref(), element_ref());
     let options_open = signal(false);
+    let chapters_open = signal(false);
     let shortcuts_open = signal(false);
+    // Non-blocking chapter markers & Jellyfin 10.9+ Trickplay sprite metadata for VOD playback.
+    let chapters_item_id = resolved.item_id;
+    let chapters_source_id = resolved.source_id;
+    let chapters_server = playing_server.clone();
+    let chapters_meta = resource(
+        move || (!live).then_some((chapters_item_id, chapters_source_id)),
+        move |(item_id, source_id), _| {
+            let srv = chapters_server.clone();
+            async move {
+                Ok::<_, String>(
+                    srv.item_chapters_and_trickplay(item_id, source_id)
+                        .await
+                        .unwrap_or_else(|_| (Vec::new(), None)),
+                )
+            }
+        },
+    );
+    let chapters_list = computed(move || chapters_meta.get().map(|(list, _)| list).unwrap_or_default());
+    let trickplay_info = computed(move || chapters_meta.get().and_then(|(_, tp)| tp));
+    let trickplay_ctx = (
+        playing_server.address(),
+        resolved.item_id,
+        resolved.source_id,
+        playing_server.token().to_owned(),
+    );
+    let remote_sub_server = playing_server.clone();
+    let remote_sub_item_id = resolved.item_id;
+    let remote_sub_source_id = resolved.source_id;
+    let remote_sub_active_source = active_source.clone();
+    let remote_sub_prev_count = active_source
+        .as_ref()
+        .map(|src| src.media_streams.iter().filter(|s| s.type_ == MediaStreamType::Subtitle).count())
+        .unwrap_or_else(|| resolved.subtitle_tracks.len());
+    let remote_sub_default_lang = request
+        .preferred_subtitle
+        .clone()
+        .flatten()
+        .or_else(|| {
+            subtitle
+                .get_untracked()
+                .and_then(|idx| resolved.subtitle_tracks.iter().find(|t| t.index == idx))
+                .and_then(|t| t.language.clone())
+        })
+        .filter(|lang| {
+            let trimmed = lang.trim();
+            (2..=3).contains(&trimmed.len()) && trimmed.bytes().all(|b| b.is_ascii_alphabetic())
+        })
+        .map(|lang| lang.trim().to_ascii_lowercase());
     // The audio tracks, and the one that plays: the player picks one of the file it plays as it is;
     // for another, the server makes another stream, which plays on from where this one was.
     let audio_tracks: Vec<(i64, String, String)> = resolved.audio_tracks.iter().map(|track| (track.index, track.label.clone(), track.codec.clone())).collect();
@@ -1048,7 +1139,8 @@ fn playback(
     };
     let subtitle_tracks_sheet = subtitle_tracks.clone();
     let has_audio_choice = audio_tracks.len() > 1;
-    let has_subtitles = !subtitle_tracks.is_empty();
+    let can_search_remote = !live && !is_local_download;
+    let has_subtitles = !subtitle_tracks.is_empty() || can_search_remote;
     // Where it was last, outside the player's state: the report as the player goes is made when
     // that state is gone.
     let last_at = Rc::new(std::cell::Cell::new(start_ms));
@@ -1108,7 +1200,12 @@ fn playback(
             *touched
         });
         set_timeout(Duration::from_secs(5), move || {
-            if touched.with(|touched| *touched) == this && !paused.get_untracked() && !options_open.get_untracked() {
+            if touched.with(|touched| *touched) == this
+                && !paused.get_untracked()
+                && !options_open.get_untracked()
+                && !chapters_open.get_untracked()
+                && !subtitles_open.get_untracked()
+            {
                 controls.set(false);
                 // The remote's (or the keyboard's) focus was in the controls, which are gone: back
                 // to the picture, which takes the keys.
@@ -1649,6 +1746,30 @@ fn playback(
                         show_toast(skipped_toast_label(kind).to_owned());
                     }
                 }
+                MediaKeyAction::PrevChapter => {
+                    let list = chapters_list.get_untracked();
+                    if let Some(target_ms) = chapters::prev_chapter_ms(&list, position.get_untracked() * 1000.0) {
+                        let clamped_ms = clamp_chapter_seek_ms(target_ms, duration.get_untracked());
+                        position.set(clamped_ms / 1000.0);
+                        seek_to(clamped_ms);
+                        if let Some((_, ch)) = chapters::current_chapter(&list, target_ms) {
+                            show_toast(format!("Chapter: {}", ch.name));
+                        }
+                        show_controls();
+                    }
+                }
+                MediaKeyAction::NextChapter => {
+                    let list = chapters_list.get_untracked();
+                    if let Some(target_ms) = chapters::next_chapter_ms(&list, position.get_untracked() * 1000.0) {
+                        let clamped_ms = clamp_chapter_seek_ms(target_ms, duration.get_untracked());
+                        position.set(clamped_ms / 1000.0);
+                        seek_to(clamped_ms);
+                        if let Some((_, ch)) = chapters::current_chapter(&list, target_ms) {
+                            show_toast(format!("Chapter: {}", ch.name));
+                        }
+                        show_controls();
+                    }
+                }
                 MediaKeyAction::ShowShortcuts => {
                     shortcuts_open.update(|open| *open = !*open);
                 }
@@ -1707,7 +1828,16 @@ fn playback(
         let dispatch_gamepad = handle_media_action.clone();
         poll_while_live(Duration::from_millis(60), move || {
             for action in drain_gamepad_actions() {
-                if live && matches!(action, MediaKeyAction::SeekBack | MediaKeyAction::SeekForward | MediaKeyAction::SkipSegment) {
+                if live
+                    && matches!(
+                        action,
+                        MediaKeyAction::SeekBack
+                            | MediaKeyAction::SeekForward
+                            | MediaKeyAction::SkipSegment
+                            | MediaKeyAction::PrevChapter
+                            | MediaKeyAction::NextChapter
+                    )
+                {
                     continue;
                 }
                 dispatch_gamepad(action);
@@ -2001,9 +2131,11 @@ fn playback(
             move || controls.get(),
             {
                 let controls_title = title.clone();
+                let trickplay_ctx = trickplay_ctx.clone();
                 move || {
                     let title = controls_title.clone();
                     let toggle = toggle.clone();
+                    let trickplay_ctx = trickplay_ctx.clone();
                 view()
                     .absolute()
                     .inset_0()
@@ -2119,7 +2251,19 @@ fn playback(
                                     .child(text("LIVE").text_sm().font_weight(FontWeight::BOLD).text_color(theme().foreground))
                                     .into_element()
                             } else {
-                                seek_bar(position, duration, buffered, seeking, seek_to, seek_stop, show_controls).into_element()
+                                seek_bar(
+                                    position,
+                                    duration,
+                                    buffered,
+                                    seeking,
+                                    chapters_list,
+                                    trickplay_info,
+                                    trickplay_ctx.clone(),
+                                    seek_to,
+                                    seek_stop,
+                                    show_controls,
+                                )
+                                .into_element()
                             }),
                     )
                 }
@@ -2175,32 +2319,50 @@ fn playback(
                     .collect(),
             )
         }))
-        .child(ui::sheet_focusing(subtitles_open, "Subtitles", Some(subtitle_chosen), move || {
-            let pick = pick_subtitle.clone();
-            let off = pick.clone();
-            let none = subtitle.get().is_none();
-            let mut rows = vec![ui::menu_row_at(none.then_some(subtitle_chosen), none.then_some(Phosphor::Check), "Off", false, move || off(None, false))];
-            for (index, label, burned) in subtitle_tracks_sheet.clone() {
-                let pick = pick.clone();
-                let on = subtitle.get() == Some(index);
-                rows.push(ui::menu_row_at(on.then_some(subtitle_chosen), on.then_some(Phosphor::Check), label, false, move || pick(Some(index), burned)));
-            }
-            let tracks = ui::menu_group(rows).into_element();
-            if subtitle.get().is_none() {
-                return tracks;
-            }
-            view().gap_3().child(tracks).child(subtitle_adjustments(delay, can_sync.clone())).into_element()
-        }))
-        .child(options_sheet(options_open, stats_open, shortcuts_open, rate, set_manual_rate, aspect, item.clone(), resolved.source_id, resume.clone()))
+        .child(subtitles_sheet(
+            subtitles_open,
+            subtitle_chosen,
+            subtitle,
+            paused,
+            subtitle_tracks_sheet,
+            pick_subtitle,
+            delay,
+            can_sync,
+            can_search_remote,
+            remote_sub_server,
+            remote_sub_item_id,
+            remote_sub_source_id,
+            remote_sub_active_source,
+            remote_sub_prev_count,
+            remote_sub_default_lang,
+            mount_intent,
+            mount_attempt_id,
+            again.clone(),
+        ))
+        .child(options_sheet(
+            options_open,
+            stats_open,
+            shortcuts_open,
+            chapters_open,
+            chapters_list,
+            rate,
+            set_manual_rate,
+            aspect,
+            item.clone(),
+            resolved.source_id,
+            resume.clone(),
+        ))
+        .child(chapters_sheet(chapters_open, chapters_list, position, duration, seek_to, show_controls))
         .child(shortcuts_sheet(shortcuts_open))
 }
 
 /// Compact overlay listing keyboard, hardware remote, and touch playback shortcuts.
 fn shortcuts_sheet(open: Signal<bool>) -> impl IntoElement {
-    const ENTRIES: [(&str, &str); 12] = [
+    const ENTRIES: [(&str, &str); 13] = [
         ("Space / K / PlayPause", "Play or pause"),
         ("← / → / J / L / RW / FF", "Seek backward / forward"),
         ("Double-tap Left / Right", "Seek backward / forward on touch"),
+        ("[ / ]", "Previous / next chapter"),
         ("< / >", "Decrease / increase playback speed"),
         ("Shift + → / 2× button", "Toggle 2× speed boost"),
         ("S", "Skip active intro, recap, or credits"),
@@ -2229,6 +2391,412 @@ fn shortcuts_sheet(open: Signal<bool>) -> impl IntoElement {
                 })
                 .collect(),
         )
+    })
+}
+
+/// Subtitles sheet: local/embedded tracks, size & sync adjustments, and inline remote subtitle
+/// search & download (`GET/POST /Items/{id}/RemoteSearch/Subtitles/...`).
+#[allow(clippy::too_many_arguments)]
+fn subtitles_sheet(
+    open: Signal<bool>,
+    chosen: ElementRef,
+    subtitle: Signal<Option<i64>>,
+    paused: Signal<bool>,
+    tracks: Vec<(i64, String, bool)>,
+    pick_subtitle: impl Fn(Option<i64>, bool) + Clone + 'static,
+    delay: Signal<f64>,
+    can_sync: impl Fn() -> bool + Clone + 'static,
+    can_search_remote: bool,
+    remote_server: std::sync::Arc<crate::server::JellyfinServer>,
+    item_id: uuid::Uuid,
+    source_id: uuid::Uuid,
+    current_source: Option<MediaSource>,
+    prev_sub_count: usize,
+    default_lang: Option<String>,
+    mount_intent: u64,
+    mount_attempt_id: u64,
+    again: impl Fn(&dyn Fn(&mut Request)) + Clone + 'static,
+) -> impl IntoElement {
+    const LANGS: [&str; 7] = ["eng", "spa", "fra", "deu", "jpn", "zho", "rus"];
+
+    let searching_remote = signal(false);
+    let selected_lang = signal(default_lang.unwrap_or_else(|| "eng".to_owned()));
+    let user_picked_lang = signal(false);
+    let search_gen = signal(0u64);
+    let user_lang_loaded = stored(false);
+    let download_error = signal(None::<String>);
+    // Kept locked across sheet close/reopen until the active POST + source poll actually settles.
+    let downloading_id = signal(None::<String>);
+
+    // Reset nested search UI when the sheet closes, but NEVER clear `downloading_id` while a POST
+    // is still in flight.
+    effect(move || {
+        if !open.get() {
+            untracked(|| {
+                searching_remote.set(false);
+                download_error.set(None);
+            });
+        }
+    });
+
+    // When opening remote search the first time, pick up the user's server subtitle language
+    // preference if valid (2–3 ASCII letters) and the user has not already picked a language chip.
+    {
+        let srv = remote_server.clone();
+        effect(move || {
+            if searching_remote.get() && !user_lang_loaded.with(|done| *done) {
+                user_lang_loaded.with(|done| *done = true);
+                let srv = srv.clone();
+                spawn(async move {
+                    if let Ok((cfg, _)) = srv.me().await
+                        && !user_picked_lang.get_untracked()
+                        && let Some(pref) = cfg.subtitle_language_preference
+                    {
+                        let trimmed = pref.trim().to_ascii_lowercase();
+                        if (2..=3).contains(&trimmed.len())
+                            && trimmed.bytes().all(|b| b.is_ascii_alphabetic())
+                            && trimmed != selected_lang.get_untracked()
+                        {
+                            selected_lang.set(trimmed);
+                            search_gen.update(|g| *g = g.wrapping_add(1));
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    // Tag every search response with `(gen, lang)` so stale results from an earlier language can
+    // never be rendered or downloaded after switching chips.
+    let remote_results = resource(
+        move || searching_remote.get().then(|| (search_gen.get(), selected_lang.get())),
+        {
+            let srv = remote_server.clone();
+            move |(gen_id, lang): (u64, String), _| {
+                let srv = srv.clone();
+                async move {
+                    let list = srv
+                        .search_remote_subtitles(item_id, &lang)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    Ok::<_, String>((gen_id, lang, list))
+                }
+            }
+        },
+    );
+
+    ui::sheet_focusing(open, "Subtitles", Some(chosen), move || {
+        let pick_subtitle = pick_subtitle.clone();
+        let tracks = tracks.clone();
+        let can_sync = can_sync.clone();
+        let remote_server = remote_server.clone();
+        let current_source = current_source.clone();
+        let again = again.clone();
+        dynamic(move || {
+            if searching_remote.get() {
+                let remote_server = remote_server.clone();
+                let current_source = current_source.clone();
+                let again = again.clone();
+                let current_lang = selected_lang.get();
+                let chip_lang = current_lang.clone();
+                let active_gen = search_gen.get();
+                let chips = view().flex_row().flex_wrap().gap_2().children(LANGS.iter().map(move |lang| {
+                    let lang_str = (*lang).to_owned();
+                    let active = chip_lang.eq_ignore_ascii_case(lang);
+                    button()
+                        .h(px(30.0))
+                        .px_3()
+                        .items_center()
+                        .justify_center()
+                        .rounded_full()
+                        .bg(if active { theme().primary } else { glass() })
+                        .border_1()
+                        .border_color(theme().border)
+                        .accessibility_label(*lang)
+                        .focus_visible(|s| s.outline(px(3.0)).outline_offset(px(2.0)).outline_color(theme().ring))
+                        .on_press(move || {
+                            download_error.set(None);
+                            user_picked_lang.set(true);
+                            selected_lang.set(lang_str.clone());
+                            search_gen.update(|g| *g = g.wrapping_add(1));
+                        })
+                        .child(
+                            text(*lang)
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(if active { theme().primary_foreground } else { theme().foreground }),
+                        )
+                }));
+
+                let body: AnyElement = match (remote_results.get(), remote_results.error()) {
+                    (_, Some(err)) => ui::menu_note(format!("Subtitle search unavailable: {err}")).into_element(),
+                    (Some((res_gen, res_lang, list)), _)
+                        if res_gen == active_gen && res_lang.eq_ignore_ascii_case(&current_lang) =>
+                    {
+                        if list.is_empty() {
+                            ui::menu_note(format!("No online subtitles found for {current_lang}.")).into_element()
+                        } else {
+                            ui::menu_group(
+                                list.into_iter()
+                                    .map(|sub| {
+                                        let srv = remote_server.clone();
+                                        let current_source = current_source.clone();
+                                        let again = again.clone();
+                                        let row_gen = res_gen;
+                                        let row_lang = res_lang.clone();
+                                        remote_subtitle_row(sub, downloading_id, move |sub_id: String| {
+                                            if downloading_id.with_untracked(Option::is_some) {
+                                                return;
+                                            }
+                                            if search_gen.get_untracked() != row_gen
+                                                || !selected_lang.get_untracked().eq_ignore_ascii_case(&row_lang)
+                                            {
+                                                return;
+                                            }
+                                            download_error.set(None);
+                                            downloading_id.set(Some(sub_id.clone()));
+                                            let srv = srv.clone();
+                                            let current_source = current_source.clone();
+                                            let again = again.clone();
+                                            spawn(async move {
+                                                let post_res = srv.download_remote_subtitle(item_id, &sub_id).await;
+                                                if let Err(err) = post_res {
+                                                    downloading_id.set(None);
+                                                    if is_playback_intent_current(mount_intent)
+                                                        && is_attempt_active(mount_attempt_id)
+                                                    {
+                                                        download_error.set(Some(format!("Could not download subtitle: {err}")));
+                                                    }
+                                                    return;
+                                                }
+                                                // Poll `media_sources` briefly (up to 4 × 400ms) so the server finishes
+                                                // indexing the newly downloaded external subtitle before we reopen.
+                                                let mut refreshed_source: Option<MediaSource> = None;
+                                                for _ in 0..4 {
+                                                    timer(Duration::from_millis(400)).await;
+                                                    if !is_playback_intent_current(mount_intent)
+                                                        || !is_attempt_active(mount_attempt_id)
+                                                    {
+                                                        downloading_id.set(None);
+                                                        return;
+                                                    }
+                                                    if let Ok(sources) = srv.media_sources(item_id).await {
+                                                        let matched = sources
+                                                            .iter()
+                                                            .find(|s| s.id == source_id)
+                                                            .or_else(|| (sources.len() == 1).then(|| &sources[0]))
+                                                            .cloned();
+                                                        if let Some(src) = matched {
+                                                            let count = src
+                                                                .media_streams
+                                                                .iter()
+                                                                .filter(|s| s.type_ == MediaStreamType::Subtitle)
+                                                                .count();
+                                                            refreshed_source = Some(src);
+                                                            if count > prev_sub_count {
+                                                                break;
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                downloading_id.set(None);
+                                                if !is_playback_intent_current(mount_intent)
+                                                    || !is_attempt_active(mount_attempt_id)
+                                                {
+                                                    return;
+                                                }
+                                                let pinned_source = refreshed_source.or(current_source);
+                                                let was_paused = paused.get_untracked();
+                                                open.set(false);
+                                                again(&|next| {
+                                                    if let Some(src) = pinned_source.clone() {
+                                                        next.source = Some(src);
+                                                    }
+                                                    next.start_paused = was_paused;
+                                                    next.toast = Some("Subtitle downloaded — reopening stream".to_owned());
+                                                });
+                                            });
+                                        })
+                                    })
+                                    .collect(),
+                            )
+                            .into_element()
+                        }
+                    }
+                    _ => view().items_center().py_6().child(ui::spinner()).into_element(),
+                };
+
+                return view()
+                    .gap_3()
+                    .child(ui::menu_group(vec![ui::menu_row(
+                        Some(Phosphor::CaretLeft),
+                        "Back to tracks",
+                        false,
+                        move || {
+                            download_error.set(None);
+                            searching_remote.set(false);
+                        },
+                    )]))
+                    .child(chips)
+                    .child(when(
+                        move || download_error.with(Option::is_some),
+                        move || ui::menu_note(move || SharedString::from(download_error.get().unwrap_or_default())),
+                    ))
+                    .child(body)
+                    .into_element();
+            }
+
+            let pick = pick_subtitle.clone();
+            let off = pick.clone();
+            let none = subtitle.get().is_none();
+            let mut rows = vec![ui::menu_row_at(
+                none.then_some(chosen),
+                none.then_some(Phosphor::Check),
+                "Off",
+                false,
+                move || off(None, false),
+            )];
+            for (index, label, burned) in tracks.clone() {
+                let pick = pick.clone();
+                let on = subtitle.get() == Some(index);
+                rows.push(ui::menu_row_at(
+                    on.then_some(chosen),
+                    on.then_some(Phosphor::Check),
+                    label,
+                    false,
+                    move || pick(Some(index), burned),
+                ));
+            }
+            let mut content = view().gap_3().child(ui::menu_group(rows));
+            if can_search_remote {
+                content = content.child(ui::menu_group(vec![ui::menu_row(
+                    Some(Phosphor::MagnifyingGlass),
+                    "Search online subtitles…",
+                    true,
+                    move || {
+                        download_error.set(None);
+                        search_gen.update(|g| *g = g.wrapping_add(1));
+                        searching_remote.set(true);
+                    },
+                )]));
+            }
+            if subtitle.get().is_some() {
+                content = content.child(subtitle_adjustments(delay, can_sync.clone()));
+            }
+            content.into_element()
+        })
+    })
+}
+
+fn remote_subtitle_row(
+    sub: RemoteSubtitle,
+    downloading_id: Signal<Option<String>>,
+    on_pick: impl Fn(String) + 'static,
+) -> AnyElement {
+    let sub_id = sub.id.clone();
+    let busy_id = sub.id.clone();
+    let title: SharedString = sub.name.clone().into();
+    let mut pills: Vec<(String, bool, bool)> = Vec::new();
+    if sub.is_hash_match {
+        pills.push(("Hash match".to_owned(), true, false));
+    }
+    if let Some(fmt) = sub.format.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        pills.push((fmt.to_ascii_uppercase(), false, true));
+    }
+    if let Some(provider) = sub.provider.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        pills.push((provider.to_owned(), false, false));
+    }
+    if let Some(dl) = sub.downloads.filter(|&n| n > 0) {
+        pills.push((format!("{dl} dl"), false, false));
+    }
+    button()
+        .flex_row()
+        .items_center()
+        .gap_3()
+        .px_4()
+        .py_3()
+        .min_h(px(54.0))
+        .text_color(theme().foreground)
+        .accessibility_label(title.clone())
+        .transition_colors()
+        .duration(motion::INSTANT)
+        .active(|s| s.bg(theme().accent))
+        .focus_visible(|s| {
+            if is_tv() {
+                s.bg(theme().primary).text_color(theme().primary_foreground)
+            } else {
+                s.bg(theme().accent)
+            }
+        })
+        .on_press(move || on_pick(sub_id.clone()))
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .gap_1()
+                .child(text(title).number_of_lines(2).text_sm().font_weight(FontWeight::MEDIUM))
+                .child((!pills.is_empty()).then(move || {
+                    view().flex_row().flex_wrap().gap_1().children(pills.into_iter().map(
+                        |(label, is_match, is_fmt)| {
+                            let (bg, fg) = if is_match {
+                                (positive().opacity(0.22), positive())
+                            } else if is_fmt {
+                                (rating_star().opacity(0.20), rating_star())
+                            } else {
+                                (theme().muted, theme().muted_foreground)
+                            };
+                            view()
+                                .px_2()
+                                .py(px(2.0))
+                                .rounded_full()
+                                .bg(bg)
+                                .child(text(label).text_xs().font_weight(FontWeight::MEDIUM).text_color(fg))
+                        },
+                    ))
+                }))
+                .child(when(
+                    move || downloading_id.with(|cur| cur.as_deref() == Some(busy_id.as_str())),
+                    || text("Downloading…").text_xs().text_color(theme().muted_foreground),
+                )),
+        )
+        .into_element()
+}
+
+/// Jump directly to any chapter marker.
+fn chapters_sheet(
+    open: Signal<bool>,
+    chapters_list: Memo<Vec<Chapter>>,
+    position: Signal<f64>,
+    duration: Signal<f64>,
+    seek_to: impl Fn(f64) + Copy + 'static,
+    show_controls: impl Fn() + Copy + 'static,
+) -> impl IntoElement {
+    ui::sheet(open, "Chapters", move || {
+        dynamic(move || {
+            let list = chapters_list.get();
+            if list.is_empty() {
+                return ui::menu_note("No chapters available.").into_element();
+            }
+            let current_idx = chapters::current_chapter(&list, position.get() * 1000.0).map(|(idx, _)| idx);
+            ui::menu_group(
+                list.into_iter()
+                    .enumerate()
+                    .map(|(idx, ch)| {
+                        let start_ms = ch.start_ms;
+                        let stamp = clock(start_ms / 1000.0);
+                        let on = current_idx == Some(idx);
+                        ui::menu_choice_checked(ch.name, Some(stamp), on, move || {
+                            let target_ms = clamp_chapter_seek_ms(start_ms, duration.get_untracked());
+                            position.set(target_ms / 1000.0);
+                            seek_to(target_ms);
+                            open.set(false);
+                            show_controls();
+                        })
+                    })
+                    .collect(),
+            )
+            .into_element()
+        })
     })
 }
 
@@ -2293,19 +2861,116 @@ fn poll_while_live(period: Duration, f: impl Fn() + 'static) {
     });
 }
 
-/// The seek bar, with the time gone and the time left. On a TV a stop of its own (`me`), where the
-/// player's left and right go 10 seconds.
+/// The seek bar, with chapter tick marks, active chapter label, optional Trickplay scrub preview,
+/// and the time gone and time left. On a TV a stop of its own (`me`), where left/right seek.
+#[allow(clippy::too_many_arguments)]
 fn seek_bar(
     position: Signal<f64>,
     duration: Signal<f64>,
     buffered: Signal<f64>,
     seeking: Signal<bool>,
+    chapters_list: Memo<Vec<Chapter>>,
+    trickplay_info: Memo<Option<TrickplayInfo>>,
+    trickplay_ctx: (String, uuid::Uuid, uuid::Uuid, String),
     seek_to: impl Fn(f64) + Copy + 'static,
     me: ElementRef,
     show_controls: impl Fn() + Copy + 'static,
 ) -> impl IntoElement {
+    let (tp_base, tp_item_id, tp_source_id, tp_token) = trickplay_ctx;
     view()
         .gap_2()
+        .child(when(
+            move || seeking.get() && trickplay_info.with(Option::is_some),
+            move || {
+                let tp_base = tp_base.clone();
+                let tp_token = tp_token.clone();
+                dynamic(move || {
+                    let Some(info) = trickplay_info.get() else {
+                        return view().into_element();
+                    };
+                    let Some((raw_sheet_w, raw_sheet_h)) = chapters::checked_sheet_dimensions(&info) else {
+                        return view().into_element();
+                    };
+                    let pos_ms = position.get() * 1000.0;
+                    let Some(tile) = chapters::trickplay_tile_for_position(&info, pos_ms) else {
+                        return view().into_element();
+                    };
+                    let Some(url) = chapters::trickplay_tile_url(
+                        &tp_base,
+                        tp_item_id,
+                        tile.width,
+                        tile.tile_index,
+                        tp_source_id,
+                        Some(&tp_token),
+                    ) else {
+                        return view().into_element();
+                    };
+                    // Raw `image(url)` cannot attach origin-scoped custom HTTP headers (e.g. Cloudflare
+                    // Access); omit the raw sprite image when custom headers are bound to this origin.
+                    let requires_custom_headers = url::Url::parse(&url)
+                        .ok()
+                        .is_some_and(|parsed| {
+                            let s = untracked(crate::settings::settings);
+                            !crate::sdks::headers_for_origin(
+                                &parsed,
+                                s.custom_headers_origin.as_deref(),
+                                &s.custom_headers,
+                            )
+                            .is_empty()
+                        });
+                    let scale = if tile.width > 240 { 240.0 / tile.width as f32 } else { 1.0 };
+                    let box_w = tile.width as f32 * scale;
+                    let box_h = tile.height as f32 * scale;
+                    let sheet_w = raw_sheet_w as f32 * scale;
+                    let sheet_h = raw_sheet_h as f32 * scale;
+                    let off_x = tile.offset_x as f32 * scale;
+                    let off_y = tile.offset_y as f32 * scale;
+                    let ch_label = chapters_list
+                        .with(|list| chapters::current_chapter(list, pos_ms).map(|(_, c)| c.name.clone()));
+                    view()
+                        .items_center()
+                        .pb_1()
+                        .child(
+                            view()
+                                .items_center()
+                                .gap_1()
+                                .p_1()
+                                .rounded_lg()
+                                .bg(glass())
+                                .border_1()
+                                .border_color(theme().border)
+                                .child((!requires_custom_headers).then(move || {
+                                    view()
+                                        .relative()
+                                        .w(px(box_w))
+                                        .h(px(box_h))
+                                        .rounded_md()
+                                        .overflow_hidden()
+                                        .bg(theme().background)
+                                        .child(
+                                            image(url)
+                                                .absolute()
+                                                .left(px(-off_x))
+                                                .top(px(-off_y))
+                                                .w(px(sheet_w))
+                                                .h(px(sheet_h)),
+                                        )
+                                }))
+                                .child(
+                                    text(match ch_label {
+                                        Some(name) => format!("{} · {name}", clock(position.get())),
+                                        None => clock(position.get()),
+                                    })
+                                    .text_xs()
+                                    .tabular_nums()
+                                    .number_of_lines(1)
+                                    .text_color(theme().foreground),
+                                ),
+                        )
+                        .into_element()
+                })
+            },
+        ))
         .child(
             view()
                 .rounded_full()
@@ -2339,6 +3004,43 @@ fn seek_bar(
                                         .w(move || Length::from(nsh_core::geometry::Percentage(buffered_fraction(buffered.get(), duration.get()) as f32))),
                                 ),
                         )
+                        .child(dynamic(move || {
+                            let dur = duration.get();
+                            let list = chapters_list.get();
+                            if dur <= 0.0 || list.is_empty() {
+                                return view().into_element();
+                            }
+                            let ticks: Vec<AnyElement> = list
+                                .iter()
+                                .filter_map(|ch| {
+                                    let frac = (ch.start_ms / 1000.0) / dur;
+                                    if frac > 0.005 && frac < 0.995 {
+                                        Some(
+                                            view()
+                                                .absolute()
+                                                .top_0()
+                                                .bottom_0()
+                                                .left(Length::from(nsh_core::geometry::Percentage(frac as f32)))
+                                                .w(px(2.0))
+                                                .bg(theme().background.opacity(0.85))
+                                                .into_element(),
+                                        )
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .collect();
+                            if ticks.is_empty() {
+                                return view().into_element();
+                            }
+                            view()
+                                .absolute()
+                                .left_0()
+                                .right_0()
+                                .h(px(5.0))
+                                .children(ticks)
+                                .into_element()
+                        }))
                         .child(
                             slider()
                                 .value(move || SliderValue::Single(position.get()))
@@ -2367,8 +3069,24 @@ fn seek_bar(
         .child(
             view()
                 .flex_row()
+                .items_center()
                 .justify_between()
+                .gap_3()
                 .child(text(move || clock(position.get())).text_sm().tabular_nums().text_color(theme().foreground))
+                .child(
+                    text(move || {
+                        let pos_ms = position.get() * 1000.0;
+                        let name = chapters_list
+                            .with(|list| chapters::current_chapter(list, pos_ms).map(|(_, ch)| ch.name.clone()))
+                            .unwrap_or_default();
+                        SharedString::from(name)
+                    })
+                    .flex_1()
+                    .text_center()
+                    .text_xs()
+                    .number_of_lines(1)
+                    .text_color(theme().muted_foreground),
+                )
                 .child(text(move || format!("-{}", clock(duration.get() - position.get()))).text_sm().tabular_nums().text_color(theme().foreground)),
         )
 }
@@ -2445,10 +3163,13 @@ fn volume_control(volume: Signal<f64>, muted: Signal<bool>) -> impl IntoElement 
 
 /// Speed and version (Remux's options menu, besides the audio and the subtitles, which have
 /// buttons of their own). Another version plays from where this one is.
+#[allow(clippy::too_many_arguments)]
 fn options_sheet(
     open: Signal<bool>,
     stats_open: Signal<bool>,
     shortcuts_open: Signal<bool>,
+    chapters_open: Signal<bool>,
+    chapters_list: Memo<Vec<Chapter>>,
     rate: Signal<f64>,
     set_manual_rate: impl Fn(f64) + Copy + 'static,
     aspect: Signal<AspectMode>,
@@ -2482,7 +3203,8 @@ fn options_sheet(
                     })
                     .collect(),
             ))
-            .child(ui::menu_group({
+            .child(dynamic(move || {
+                let has_chapters = chapters_list.with(|list| !list.is_empty());
                 let mut rows = vec![
                     ui::menu_row(
                         Some(Phosphor::CornersOut),
@@ -2496,13 +3218,19 @@ fn options_sheet(
                         move |on| stats_open.set(on),
                     ),
                 ];
+                if has_chapters {
+                    rows.push(ui::menu_row(Some(Phosphor::ListBullets), "Chapters", true, move || {
+                        open.set(false);
+                        chapters_open.set(true);
+                    }));
+                }
                 if has_keyboard() {
                     rows.push(ui::menu_row(Some(Phosphor::Keyboard), "Keyboard shortcuts", true, move || {
                         open.set(false);
                         shortcuts_open.set(true);
                     }));
                 }
-                rows
+                ui::menu_group(rows).into_element()
             }))
             .child(dynamic(move || {
                 let list = versions.get().unwrap_or_default();
@@ -2720,6 +3448,17 @@ fn buffered_seconds_from_snapshot(state: &serde_json::Value) -> f64 {
     state.get("buffered").and_then(serde_json::Value::as_f64).unwrap_or(0.0).max(0.0) / 1000.0
 }
 
+/// Clamps a chapter seek target (ms) to `(duration_s * 1000 - 500).max(0)` ONLY when
+/// `duration_s` is finite and positive; otherwise seeks directly to `start_ms.max(0.0)`.
+fn clamp_chapter_seek_ms(start_ms: f64, duration_s: f64) -> f64 {
+    let target = if start_ms.is_finite() { start_ms.max(0.0) } else { 0.0 };
+    if duration_s.is_finite() && duration_s > 0.0 {
+        target.min((duration_s * 1000.0 - 500.0).max(0.0))
+    } else {
+        target
+    }
+}
+
 fn buffered_fraction(buffered_s: f64, duration_s: f64) -> f64 {
     if duration_s <= 0.0 || !buffered_s.is_finite() || !duration_s.is_finite() {
         return 0.0;
@@ -2820,6 +3559,8 @@ mod tests {
             transcoding_reasons: vec![],
             probe_unverified: false,
             required_http_headers: vec![],
+            provenance: crate::media::StreamProvenance::default(),
+            media_attachments: vec![],
         };
         assert_eq!(match_audio_stream_by_language(&source, "JPN"), Some(2));
         assert_eq!(match_audio_stream_by_language(&source, "fra"), None);
@@ -2873,6 +3614,8 @@ mod tests {
             transcoding_reasons: vec![],
             probe_unverified: false,
             required_http_headers: vec![],
+            provenance: crate::media::StreamProvenance::default(),
+            media_attachments: vec![],
         };
         let (s0, s1, s2) = (make_src("s0"), make_src("s1"), make_src("s2"));
         {
@@ -2962,6 +3705,10 @@ mod tests {
         assert_eq!(map_media_key("s", false), Some(MediaKeyAction::SkipSegment));
         assert_eq!(map_media_key("S", false), Some(MediaKeyAction::SkipSegment));
         assert_eq!(map_media_key("s", true), None);
+        assert_eq!(map_media_key("[", false), Some(MediaKeyAction::PrevChapter));
+        assert_eq!(map_media_key("]", false), Some(MediaKeyAction::NextChapter));
+        assert_eq!(map_media_key("[", true), None);
+        assert_eq!(map_media_key("]", true), None);
 
         // Channel zapping is live-only.
         assert_eq!(map_media_key("ChannelUp", true), Some(MediaKeyAction::ChannelUp));
@@ -3024,5 +3771,19 @@ mod tests {
         assert_eq!(prev, None);
         // If already at 2.0 with no prior saved rate, falls back to 1.0.
         assert_eq!(toggle_quick_boost(2.0, &mut prev), 1.0);
+    }
+
+    #[test]
+    fn clamp_chapter_seek_ms_only_clamps_when_duration_is_positive() {
+        // Unknown / zero / NaN duration must NOT clamp the chapter target down to 0.
+        assert_eq!(clamp_chapter_seek_ms(120_000.0, 0.0), 120_000.0);
+        assert_eq!(clamp_chapter_seek_ms(120_000.0, -5.0), 120_000.0);
+        assert_eq!(clamp_chapter_seek_ms(120_000.0, f64::NAN), 120_000.0);
+        // Negative / NaN target floors at 0.
+        assert_eq!(clamp_chapter_seek_ms(-100.0, 0.0), 0.0);
+        assert_eq!(clamp_chapter_seek_ms(f64::NAN, 100.0), 0.0);
+        // Positive duration clamps 500ms before EOF while leaving earlier chapters exact.
+        assert_eq!(clamp_chapter_seek_ms(60_000.0, 120.0), 60_000.0);
+        assert_eq!(clamp_chapter_seek_ms(125_000.0, 120.0), 119_500.0);
     }
 }

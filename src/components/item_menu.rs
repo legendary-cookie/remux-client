@@ -76,9 +76,69 @@ fn toggle(
     }
 }
 
+/// Serialized single-flight state machine for Like/Dislike mutations on an item so overlapping
+/// clicks never race on the wire and a stale failure can never revert a newer confirmed state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LikeWriteQueue {
+    displayed: Option<bool>,
+    confirmed: Option<bool>,
+    in_flight: bool,
+    pending: Option<Option<bool>>,
+}
+
+impl LikeWriteQueue {
+    fn new(initial: Option<bool>) -> Self {
+        Self {
+            displayed: initial,
+            confirmed: initial,
+            in_flight: false,
+            pending: None,
+        }
+    }
+
+    /// Applies an optimistic toggle for `desired_button` (`true` = Like, `false` = Dislike).
+    /// Returns `Some(target)` when the caller should start the worker loop, or `None` when the
+    /// active worker will pick up the coalesced pending value after its current request settles.
+    fn enqueue_toggle(&mut self, desired_button: bool) -> Option<Option<bool>> {
+        let next = if self.displayed == Some(desired_button) { None } else { Some(desired_button) };
+        self.displayed = next;
+        if self.in_flight {
+            self.pending = Some(next);
+            None
+        } else {
+            self.in_flight = true;
+            Some(next)
+        }
+    }
+
+    /// Marks `sent` as confirmed by the server and returns the next coalesced write, if any.
+    fn finish_ok(&mut self, sent: Option<bool>) -> Option<Option<bool>> {
+        self.confirmed = sent;
+        if let Some(next) = self.pending.take() {
+            Some(next)
+        } else {
+            self.in_flight = false;
+            None
+        }
+    }
+
+    /// Handles a failed request: advances to any newer queued write, otherwise rolls `displayed`
+    /// back to `last_confirmed` and clears `in_flight`.
+    fn finish_err(&mut self) -> Option<Option<bool>> {
+        if let Some(next) = self.pending.take() {
+            Some(next)
+        } else {
+            self.displayed = self.confirmed;
+            self.in_flight = false;
+            None
+        }
+    }
+}
+
 fn choices(media: Media, open: Signal<bool>, picking: Signal<bool>, first: ElementRef) -> impl IntoElement {
     let watched = signal(media.is_watched());
     let favorite = signal(media.is_favorite());
+    let like_queue = signal(LikeWriteQueue::new(media.likes()));
     let watchlist = signal(media.is_watchlist());
     let ignored = signal(media.is_ignored());
     let mix_status = signal(None::<String>);
@@ -88,6 +148,35 @@ fn choices(media: Media, open: Signal<bool>, picking: Signal<bool>, first: Eleme
     let toggle_favorite = toggle(favorite, &media, |server, on, media| Box::pin(async move { server.set_favorite(on, &media).await }));
     let toggle_watchlist = toggle(watchlist, &media, |server, on, media| Box::pin(async move { server.set_watchlist(on, &media).await }));
     let toggle_ignored = toggle(ignored, &media, |server, on, media| Box::pin(async move { server.set_ignored(on, &media).await }));
+    let rate_item_id = media.id;
+    let set_like_state = move |desired: bool| {
+        let mut start = None;
+        like_queue.update(|q| start = q.enqueue_toggle(desired));
+        let Some(mut to_send) = start else { return };
+        spawn(async move {
+            loop {
+                match server().set_user_like(rate_item_id, to_send).await {
+                    Ok(()) => {
+                        let mut next = None;
+                        like_queue.update(|q| next = q.finish_ok(to_send));
+                        match next {
+                            Some(n) => to_send = n,
+                            None => break,
+                        }
+                    }
+                    Err(error) => {
+                        log::error!("could not update like/dislike: {error}");
+                        let mut next = None;
+                        like_queue.update(|q| next = q.finish_err());
+                        match next {
+                            Some(n) => to_send = n,
+                            None => break,
+                        }
+                    }
+                }
+            }
+        });
+    };
 
     let mut rows = Vec::new();
     // Play (or Resume) a film or an episode, through the choice of its version.
@@ -116,6 +205,18 @@ fn choices(media: Media, open: Signal<bool>, picking: Signal<bool>, first: Eleme
             move || SharedString::from(if favorite.get() { "Remove from favorites" } else { "Add to favorites" }),
             false,
             toggle_favorite,
+        ),
+        ui::menu_row(
+            Some(Phosphor::ThumbsUp),
+            move || SharedString::from(if like_queue.with(|q| q.displayed) == Some(true) { "Remove like" } else { "Like" }),
+            false,
+            move || set_like_state(true),
+        ),
+        ui::menu_row(
+            Some(Phosphor::ThumbsDown),
+            move || SharedString::from(if like_queue.with(|q| q.displayed) == Some(false) { "Remove dislike" } else { "Dislike" }),
+            false,
+            move || set_like_state(false),
         ),
     ]);
     if matches!(media.media_type, MediaType::Audio | MediaType::Album | MediaType::MusicArtist) && crate::music::available() {
@@ -336,4 +437,35 @@ fn playlist_picker(media: Media, open: Signal<bool>, picking: Signal<bool>) -> i
             move || error.get().is_some(),
             move || ui::menu_note(error.get().unwrap_or_default()),
         ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::LikeWriteQueue;
+
+    #[test]
+    fn like_write_queue_serializes_overlapping_clicks_and_rolls_back_to_confirmed() {
+        let mut q = LikeWriteQueue::new(None);
+        // First click: Like starts immediately.
+        assert_eq!(q.enqueue_toggle(true), Some(Some(true)));
+        assert_eq!(q.displayed, Some(true));
+        // Second click while first is in flight: Dislike is queued, does not start a parallel call.
+        assert_eq!(q.enqueue_toggle(false), None);
+        assert_eq!(q.displayed, Some(false));
+        // Even if the older Like request fails, the newer Dislike proceeds without reverting UI.
+        assert_eq!(q.finish_err(), Some(Some(false)));
+        assert_eq!(q.displayed, Some(false));
+        assert_eq!(q.confirmed, None);
+        // Dislike succeeds -> confirmed becomes Some(false), queue goes idle.
+        assert_eq!(q.finish_ok(Some(false)), None);
+        assert_eq!(q.confirmed, Some(false));
+        assert!(!q.in_flight);
+
+        // Next click removes Dislike -> None; if that fails with nothing queued, rolls back to Some(false).
+        assert_eq!(q.enqueue_toggle(false), Some(None));
+        assert_eq!(q.displayed, None);
+        assert_eq!(q.finish_err(), None);
+        assert_eq!(q.displayed, Some(false));
+        assert_eq!(q.confirmed, Some(false));
+    }
 }

@@ -748,8 +748,14 @@ impl JellyfinServer {
     }
 
     /// A text subtitle as WebVTT.
+    #[allow(dead_code)]
     pub fn subtitle_url(&self, item_id: Uuid, source_id: Uuid, index: i64) -> url::Url {
-        sdks::subtitle_url(&self.base, item_id, source_id, index, "vtt", Some(&self.token))
+        self.subtitle_url_for_format(item_id, source_id, index, "vtt")
+    }
+
+    /// A text subtitle in the requested format (e.g. `"ass"` for native mpv libass, `"vtt"` elsewhere).
+    pub fn subtitle_url_for_format(&self, item_id: Uuid, source_id: Uuid, index: i64, format: &str) -> url::Url {
+        sdks::subtitle_url(&self.base, item_id, source_id, index, format, Some(&self.token))
     }
 
     pub async fn genres(&self) -> Result<Vec<media::Genre>> {
@@ -1299,10 +1305,13 @@ impl Endpoint for GetPrograms {
     }
 }
 
-/// `item` as one the player can play: a trailer (a kind the app has no page for, so left out of
-/// lists) as a film, which it plays as.
+/// `item` as one the player can play: a trailer or extra video (kinds the app has no dedicated
+/// page for) as a film, which it plays as.
 fn playable(mut item: sdks::BaseItemDto) -> sdks::BaseItemDto {
-    if matches!(item.type_, sdks::MediaType::Trailer) {
+    if matches!(
+        item.type_,
+        sdks::MediaType::Trailer | sdks::MediaType::Video | sdks::MediaType::MusicVideo
+    ) {
         item.type_ = sdks::MediaType::Movie;
     }
     item
@@ -1449,6 +1458,223 @@ impl JellyfinServer {
             .await?;
         Ok(res.items.into_iter().filter_map(|item| Media::try_from(item).ok()).collect())
     }
+
+    /// Fetches chapter markers and Jellyfin 10.9+ Trickplay sprite metadata for `item_id`
+    /// (`GET /Users/{uid}/Items/{id}?Fields=Chapters,Trickplay`).
+    pub async fn item_chapters_and_trickplay(
+        &self,
+        item_id: Uuid,
+        source_id: Uuid,
+    ) -> Result<(Vec<crate::player::chapters::Chapter>, Option<crate::player::chapters::TrickplayInfo>)> {
+        let value = match self
+            .client
+            .execute(GetItemChaptersAndTrickplay {
+                user_id: self.user_id,
+                item_id,
+            })
+            .await
+        {
+            Ok(value) => value,
+            Err(sdks::ApiError::Http { status: 404 | 405, .. }) => return Ok((Vec::new(), None)),
+            Err(error) => return Err(error.into()),
+        };
+        let chapters = crate::player::chapters::parse_chapters_from_json(&value);
+        let trickplay = crate::player::chapters::parse_trickplay_from_json(&value, source_id);
+        Ok((chapters, trickplay))
+    }
+
+    /// Searches remote subtitle providers configured on the server
+    /// (`GET /Items/{item_id}/RemoteSearch/Subtitles/{language}`).
+    pub async fn search_remote_subtitles(&self, item_id: Uuid, language: &str) -> Result<Vec<RemoteSubtitle>> {
+        let lang = language.trim().to_ascii_lowercase();
+        if !is_valid_subtitle_language(&lang) {
+            return Err(anyhow!("Invalid subtitle language code (expected 2–3 ASCII letters)"));
+        }
+        let value = self
+            .client
+            .execute(GetRemoteSubtitles {
+                item_id,
+                language: lang,
+            })
+            .await?;
+        Ok(parse_remote_subtitles_from_json(&value))
+    }
+
+    /// Downloads a remote subtitle onto the server
+    /// (`POST /Items/{item_id}/RemoteSearch/Subtitles/{subtitle_id}`).
+    pub async fn download_remote_subtitle(&self, item_id: Uuid, subtitle_id: &str) -> Result<()> {
+        let trimmed = subtitle_id.trim();
+        if !is_valid_remote_subtitle_id(trimmed) {
+            return Err(anyhow!("Invalid remote subtitle id"));
+        }
+        let encoded = encode_path_segment(trimmed);
+        self.client
+            .execute(DownloadRemoteSubtitle {
+                item_id,
+                subtitle_id_encoded: encoded,
+            })
+            .await?;
+        Ok(())
+    }
+
+    /// Special features / extras for a movie or series
+    /// (`GET /Users/{uid}/Items/{item_id}/SpecialFeatures`).
+    pub async fn special_features(&self, item_id: Uuid) -> Result<Vec<Media>> {
+        match self
+            .client
+            .execute(GetSpecialFeatures {
+                user_id: self.user_id,
+                item_id,
+            })
+            .await
+        {
+            Ok(items) => Ok(items
+                .into_iter()
+                .filter_map(|item| Media::try_from(playable(item)).ok())
+                .collect()),
+            Err(sdks::ApiError::Http { status: 404 | 405, .. }) => Ok(Vec::new()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Upcoming episodes for followed/library shows (`GET /Shows/Upcoming?UserId={uid}&Limit={limit}`).
+    pub async fn upcoming_episodes(&self, limit: i32) -> Result<Vec<Media>> {
+        match self
+            .client
+            .execute(GetUpcomingEpisodes {
+                user_id: self.user_id,
+                limit: limit.clamp(1, 50),
+            })
+            .await
+        {
+            Ok(res) => Ok(res.items.into_iter().filter_map(|item| Media::try_from(item).ok()).collect()),
+            Err(sdks::ApiError::Http { status: 404 | 405, .. }) => Ok(Vec::new()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Sets or clears the user's like/dislike rating for `item_id`
+    /// (`POST /Users/{uid}/Items/{item_id}/Rating?Likes=true|false` or `DELETE .../Rating`).
+    pub async fn set_user_like(&self, item_id: Uuid, likes: Option<bool>) -> Result<()> {
+        self.client
+            .execute(SetUserRating {
+                user_id: self.user_id,
+                item_id,
+                likes,
+            })
+            .await?;
+        crate::user_data::changed([Some(item_id), None, None]);
+        Ok(())
+    }
+}
+
+/// A remote subtitle result returned by `GET /Items/{item_id}/RemoteSearch/Subtitles/{language}`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RemoteSubtitle {
+    pub id: String,
+    pub name: String,
+    pub language: Option<String>,
+    pub provider: Option<String>,
+    pub format: Option<String>,
+    pub downloads: Option<i32>,
+    pub is_hash_match: bool,
+}
+
+pub fn is_valid_subtitle_language(lang: &str) -> bool {
+    (2..=3).contains(&lang.len()) && lang.bytes().all(|b| b.is_ascii_alphabetic())
+}
+
+/// Validates a remote subtitle id before path-segment interpolation, rejecting empty, dot-segment
+/// (`.` / `..`), and raw path-separator values.
+pub fn is_valid_remote_subtitle_id(id: &str) -> bool {
+    let trimmed = id.trim();
+    !trimmed.is_empty()
+        && trimmed != "."
+        && trimmed != ".."
+        && !trimmed.contains('/')
+        && !trimmed.contains('\\')
+}
+
+pub fn encode_path_segment(segment: &str) -> String {
+    let mut out = String::with_capacity(segment.len());
+    for byte in segment.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(&mut out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
+fn parse_remote_subtitles_from_json(value: &serde_json::Value) -> Vec<RemoteSubtitle> {
+    let Some(items) = value.as_array() else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|entry| {
+            let obj = entry.as_object()?;
+            let id = obj
+                .get("Id")
+                .or_else(|| obj.get("id"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?
+                .to_owned();
+            let name = obj
+                .get("Name")
+                .or_else(|| obj.get("name"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&id)
+                .to_owned();
+            let language = obj
+                .get("ThreeLetterISOLanguageName")
+                .or_else(|| obj.get("threeLetterISOLanguageName"))
+                .or_else(|| obj.get("Language"))
+                .or_else(|| obj.get("language"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let provider = obj
+                .get("ProviderName")
+                .or_else(|| obj.get("providerName"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let format = obj
+                .get("Format")
+                .or_else(|| obj.get("format"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let downloads = obj
+                .get("DownloadCount")
+                .or_else(|| obj.get("downloadCount"))
+                .and_then(serde_json::Value::as_i64)
+                .and_then(|n| i32::try_from(n).ok());
+            let is_hash_match = obj
+                .get("IsHashMatch")
+                .or_else(|| obj.get("isHashMatch"))
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            Some(RemoteSubtitle {
+                id,
+                name,
+                language,
+                provider,
+                format,
+                downloads,
+                is_hash_match,
+            })
+        })
+        .collect()
 }
 
 /// One line of track lyrics (synced when `start_ms` is present, plain otherwise).
@@ -1537,6 +1763,138 @@ impl Endpoint for GetSimilarItems {
     }
 }
 
+/// `GET /Users/{uid}/Items/{id}?Fields=Chapters,Trickplay`: lightweight chapter & trickplay lookup.
+#[derive(Clone)]
+struct GetItemChaptersAndTrickplay {
+    user_id: Uuid,
+    item_id: Uuid,
+}
+
+impl Endpoint for GetItemChaptersAndTrickplay {
+    type Output = serde_json::Value;
+
+    fn path(&self) -> String {
+        format!("/Users/{}/Items/{}", self.user_id.simple(), self.item_id.simple())
+    }
+
+    fn query_params(&self) -> impl serde::Serialize + '_ {
+        [("Fields", "Chapters,Trickplay")]
+    }
+}
+
+/// `GET /Items/{id}/RemoteSearch/Subtitles/{language}`: search remote subtitle providers.
+#[derive(Clone)]
+struct GetRemoteSubtitles {
+    item_id: Uuid,
+    language: String,
+}
+
+impl Endpoint for GetRemoteSubtitles {
+    type Output = serde_json::Value;
+
+    fn path(&self) -> String {
+        format!("/Items/{}/RemoteSearch/Subtitles/{}", self.item_id.simple(), self.language)
+    }
+}
+
+/// `POST /Items/{id}/RemoteSearch/Subtitles/{subtitle_id}`: download a remote subtitle.
+#[derive(Clone)]
+struct DownloadRemoteSubtitle {
+    item_id: Uuid,
+    subtitle_id_encoded: String,
+}
+
+impl Endpoint for DownloadRemoteSubtitle {
+    type Output = serde_json::Value;
+
+    fn path(&self) -> String {
+        format!(
+            "/Items/{}/RemoteSearch/Subtitles/{}",
+            self.item_id.simple(),
+            self.subtitle_id_encoded
+        )
+    }
+
+    fn method(&self) -> http::Method {
+        http::Method::POST
+    }
+}
+
+/// `GET /Users/{uid}/Items/{id}/SpecialFeatures`: extras & special features for a title.
+#[derive(Clone)]
+struct GetSpecialFeatures {
+    user_id: Uuid,
+    item_id: Uuid,
+}
+
+impl Endpoint for GetSpecialFeatures {
+    type Output = Vec<sdks::BaseItemDto>;
+
+    fn path(&self) -> String {
+        format!(
+            "/Users/{}/Items/{}/SpecialFeatures",
+            self.user_id.simple(),
+            self.item_id.simple()
+        )
+    }
+}
+
+/// `GET /Shows/Upcoming?UserId={uid}&Limit={limit}`: upcoming episodes across library shows.
+#[derive(Clone)]
+struct GetUpcomingEpisodes {
+    user_id: Uuid,
+    limit: i32,
+}
+
+impl Endpoint for GetUpcomingEpisodes {
+    type Output = sdks::QueryResult<sdks::BaseItemDto>;
+
+    fn path(&self) -> String {
+        "/Shows/Upcoming".to_owned()
+    }
+
+    fn query_params(&self) -> impl serde::Serialize + '_ {
+        [
+            ("UserId", self.user_id.simple().to_string()),
+            ("Limit", self.limit.to_string()),
+        ]
+    }
+}
+
+/// `POST /Users/{uid}/Items/{id}/Rating?Likes=true|false` or `DELETE .../Rating`.
+#[derive(Clone)]
+struct SetUserRating {
+    user_id: Uuid,
+    item_id: Uuid,
+    likes: Option<bool>,
+}
+
+impl Endpoint for SetUserRating {
+    type Output = serde_json::Value;
+
+    fn path(&self) -> String {
+        format!(
+            "/Users/{}/Items/{}/Rating",
+            self.user_id.simple(),
+            self.item_id.simple()
+        )
+    }
+
+    fn method(&self) -> http::Method {
+        if self.likes.is_some() {
+            http::Method::POST
+        } else {
+            http::Method::DELETE
+        }
+    }
+
+    fn query_params(&self) -> impl serde::Serialize + '_ {
+        self.likes
+            .map(|likes| vec![("Likes", if likes { "true" } else { "false" })])
+            .unwrap_or_default()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1621,5 +1979,64 @@ mod tests {
         let unicode_merged = merge_watch_providers(vec![], unicode_tags);
         assert_eq!(unicode_merged.len(), 1);
         assert_eq!(unicode_merged[0].name, "MUBI");
+    }
+
+    #[test]
+    fn remote_subtitle_validation_encoding_and_parsing() {
+        assert!(is_valid_subtitle_language("eng"));
+        assert!(is_valid_subtitle_language("en"));
+        assert!(is_valid_subtitle_language("JPN"));
+        assert!(!is_valid_subtitle_language(""));
+        assert!(!is_valid_subtitle_language("e"));
+        assert!(!is_valid_subtitle_language("engl"));
+        assert!(!is_valid_subtitle_language("en-US"));
+        assert!(!is_valid_subtitle_language("../eng"));
+
+        assert!(is_valid_remote_subtitle_id("os_12345"));
+        assert!(is_valid_remote_subtitle_id("sub.123-abc"));
+        assert!(!is_valid_remote_subtitle_id(""));
+        assert!(!is_valid_remote_subtitle_id("   "));
+        assert!(!is_valid_remote_subtitle_id("."));
+        assert!(!is_valid_remote_subtitle_id(".."));
+        assert!(!is_valid_remote_subtitle_id("a/b"));
+        assert!(!is_valid_remote_subtitle_id("a\\b"));
+
+        assert_eq!(encode_path_segment("abc_123-4.5~"), "abc_123-4.5~");
+        assert_eq!(encode_path_segment("sub/id?a=1 b"), "sub%2Fid%3Fa%3D1%20b");
+
+        let payload = serde_json::json!([
+            {
+                "Id": "os_123/456",
+                "Name": "Movie.2024.WEB-DL.eng.srt",
+                "ThreeLetterISOLanguageName": "eng",
+                "ProviderName": "OpenSubtitles",
+                "Format": "srt",
+                "DownloadCount": 1420,
+                "IsHashMatch": true
+            },
+            {
+                "Id": "subdl_9",
+                "Name": "",
+                "Language": "jpn",
+                "ProviderName": "SubDL",
+                "Format": "ass",
+                "DownloadCount": 12
+            },
+            {
+                "Name": "Missing id"
+            }
+        ]);
+        let parsed = parse_remote_subtitles_from_json(&payload);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].id, "os_123/456");
+        assert_eq!(parsed[0].name, "Movie.2024.WEB-DL.eng.srt");
+        assert_eq!(parsed[0].language.as_deref(), Some("eng"));
+        assert_eq!(parsed[0].provider.as_deref(), Some("OpenSubtitles"));
+        assert_eq!(parsed[0].format.as_deref(), Some("srt"));
+        assert_eq!(parsed[0].downloads, Some(1420));
+        assert!(parsed[0].is_hash_match);
+        assert_eq!(parsed[1].name, "subdl_9");
+        assert_eq!(parsed[1].language.as_deref(), Some("jpn"));
+        assert!(!parsed[1].is_hash_match);
     }
 }

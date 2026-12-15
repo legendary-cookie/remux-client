@@ -12,7 +12,10 @@ use crate::media::{Catalog, CatalogId, Media, MediaType};
 
 mod jellyfin;
 pub mod ws;
-pub use jellyfin::{JellyfinServer, LyricLine, QuickConnectRequest, WatchProvider, active_lyric_index, provider_tag};
+pub use jellyfin::{
+    JellyfinServer, LyricLine, QuickConnectRequest, RemoteSubtitle, WatchProvider,
+    active_lyric_index, provider_tag,
+};
 
 /// What to fetch from the server. Doubles as the cache key.
 #[derive(Builder, Debug, Hash, Clone, PartialEq, Eq)]

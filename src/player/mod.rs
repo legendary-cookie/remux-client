@@ -2,6 +2,7 @@
 
 pub mod api;
 pub mod badges;
+pub mod chapters;
 pub mod cues;
 pub mod engine;
 #[cfg(target_os = "android")]

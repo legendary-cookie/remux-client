@@ -93,12 +93,14 @@ fn content(item: Media, full: bool) -> impl IntoElement {
         .child((!is_wide()).then(|| story_teaser(&item)).flatten())
         // What to watch first (a show's episodes, the trailers, the cast); what it is about at
         // the bottom, as the hero's More info has it. The remote's rows: the seasons (0), their
-        // episodes (1), the trailers (2), the cast (3), about it (4), more like this (5).
+        // episodes (1), the trailers (2), the cast (3), about it (4), more like this (5),
+        // special features (6).
         .child(series.then(|| seasons::seasons(item.clone(), 0)))
         .child(full.then(|| trailers_row(&item, 2)).flatten())
         .child(full.then(|| cast_row(&item, 3)).flatten())
         .child(media_info(&item, 4))
         .child((full && matches!(item.media_type, MediaType::Movie | MediaType::Series)).then(|| similar_row(item.id, 5)))
+        .child((full && matches!(item.media_type, MediaType::Movie | MediaType::Series)).then(|| special_features_row(item.id, 6)))
         .child((item.media_type == MediaType::Episode).then(|| view()))
 }
 
@@ -114,13 +116,51 @@ fn similar_row(id: Uuid, place: usize) -> impl IntoElement {
         if items.is_empty() {
             return view().into_element();
         }
-        untracked(move || similar_cards(items, place, focus).into_element())
+        untracked(move || {
+            media_cards_row("More like this", "similar", items, CardVariant::Poster, place, focus, nav::open_media)
+                .into_element()
+        })
     })
 }
 
-fn similar_cards(items: Vec<Media>, place: usize, focus: tv_focus::Scope) -> View {
+/// Special features / extras from `GET /Users/{uid}/Items/{id}/SpecialFeatures`.
+/// Hidden when empty; supports TV remote focus at row `place`.
+fn special_features_row(id: Uuid, place: usize) -> impl IntoElement {
+    let extras = resource(move || Some(id), move |id, _| async move {
+        server().special_features(id).await.map_err(|error| error.to_string())
+    });
+    let focus = tv_focus::Scope::current();
+    dynamic(move || {
+        let items = extras.get().unwrap_or_default();
+        if items.is_empty() {
+            return view().into_element();
+        }
+        untracked(move || {
+            media_cards_row(
+                "Special features",
+                "special-features",
+                items,
+                CardVariant::Landscape,
+                place,
+                focus,
+                crate::components::play_with_choice,
+            )
+            .into_element()
+        })
+    })
+}
+
+fn media_cards_row(
+    title: &'static str,
+    test_id: &'static str,
+    items: Vec<Media>,
+    variant: CardVariant,
+    place: usize,
+    focus: tv_focus::Scope,
+    on_press: fn(Media),
+) -> View {
     let count = items.len();
-    let (width, height) = ui::card_size(CardVariant::Poster);
+    let (width, height) = ui::card_size(variant);
     let gap = ui::card_gap();
     let top_room = if is_tv() { 12.0 } else { 6.0 };
     let row_space = if is_tv() { 32.0 } else { 24.0 };
@@ -134,7 +174,7 @@ fn similar_cards(items: Vec<Media>, place: usize, focus: tv_focus::Scope) -> Vie
             focus.set_row(place, me);
         }
         let media = stored(item);
-        ui::media_card(me, move || Some(media.with(|m| m.clone())), CardVariant::Poster, nav::open_media)
+        ui::media_card(me, move || Some(media.with(|m| m.clone())), variant, on_press)
             .on_focus(move || {
                 if focused.with_untracked(|focused| *focused != at) {
                     focused.set(at);
@@ -159,8 +199,8 @@ fn similar_cards(items: Vec<Media>, place: usize, focus: tv_focus::Scope) -> Vie
     view()
         .pt(px(row_space))
         .gap_3()
-        .test_id("similar")
-        .child(text("More like this").px_6().text_xl().font_weight(FontWeight::SEMIBOLD).text_color(theme().foreground))
+        .test_id(test_id)
+        .child(text(title).px_6().text_xl().font_weight(FontWeight::SEMIBOLD).text_color(theme().foreground))
         .child(arrows.around(
             scroll,
             move || count as f32 * (width + gap) - gap + 48.0,

@@ -146,6 +146,51 @@ fn strip_matching_quotes(value: &str) -> &str {
     value
 }
 
+/// Parses `"headers"` from a player `source` JSON payload (array of `[name, value]` pairs,
+/// array of `"Name: Value"` lines, or object map) into individual sanitized `"Name: Value"`
+/// entries suitable for mpv's `change-list http-header-fields append`, stripping NUL/CR/LF while
+/// preserving commas inside header values.
+#[cfg_attr(not(any(target_os = "windows", target_os = "linux")), allow(dead_code))]
+pub fn parse_http_headers(value: Option<&serde_json::Value>) -> Vec<String> {
+    let Some(value) = value else {
+        return Vec::new();
+    };
+    let sanitize = |s: &str| s.replace(['\0', '\r', '\n'], "");
+    let mut entries = Vec::new();
+    if let Some(map) = value.as_object() {
+        for (k, v) in map {
+            if let Some(val) = v.as_str() {
+                let k = sanitize(k).trim().to_owned();
+                let val = sanitize(val).trim().to_owned();
+                if !k.is_empty() && !val.is_empty() {
+                    entries.push(format!("{k}: {val}"));
+                }
+            }
+        }
+    } else if let Some(list) = value.as_array() {
+        for item in list {
+            if let Some(line) = item.as_str() {
+                let line = sanitize(line).trim().to_owned();
+                if !line.is_empty() {
+                    entries.push(line);
+                }
+            } else if let Some(pair) = item.as_array()
+                && let (Some(k), Some(v)) = (
+                    pair.first().and_then(serde_json::Value::as_str),
+                    pair.get(1).and_then(serde_json::Value::as_str),
+                )
+            {
+                let k = sanitize(k).trim().to_owned();
+                let v = sanitize(v).trim().to_owned();
+                if !k.is_empty() && !v.is_empty() {
+                    entries.push(format!("{k}: {v}"));
+                }
+            }
+        }
+    }
+    entries
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -215,5 +260,27 @@ deband-iterations = 2
                 ("volume-max".to_owned(), "150".to_owned()),
             ]
         );
+    }
+
+    #[test]
+    fn parse_http_headers_preserves_commas_and_strips_crlf() {
+        let arr = serde_json::json!([
+            ["CF-Access-Client-Id", "id-1"],
+            ["Accept-Language", "en-US, en;q=0.9"],
+            ["X-Injected", "ok\r\nEvil: 1"],
+            "User-Agent: Remux"
+        ]);
+        assert_eq!(
+            parse_http_headers(Some(&arr)),
+            vec![
+                "CF-Access-Client-Id: id-1".to_owned(),
+                "Accept-Language: en-US, en;q=0.9".to_owned(),
+                "X-Injected: okEvil: 1".to_owned(),
+                "User-Agent: Remux".to_owned(),
+            ]
+        );
+        let obj = serde_json::json!({ "X-Custom": "a,b,c" });
+        assert_eq!(parse_http_headers(Some(&obj)), vec!["X-Custom: a,b,c".to_owned()]);
+        assert!(parse_http_headers(None).is_empty());
     }
 }

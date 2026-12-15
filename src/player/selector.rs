@@ -297,6 +297,8 @@ mod tests {
             transcoding_reasons: Vec::new(),
             probe_unverified: false,
             required_http_headers: Vec::new(),
+            provenance: crate::media::StreamProvenance::default(),
+            media_attachments: Vec::new(),
         }
     }
 

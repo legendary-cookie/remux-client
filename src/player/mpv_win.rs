@@ -209,7 +209,7 @@ enum VideoCmd {
         url: String,
         start_ms: f64,
         subtitles: Vec<(i64, String, String, String)>,
-        headers: Option<String>,
+        headers: Vec<String>,
     },
     Paused(bool),
     Subtitle(i64),
@@ -333,10 +333,10 @@ impl WorkerState {
                 self.pending_subtitles = subtitles;
                 self.failed = None;
                 self.file_loaded = false;
-                if let Some(h) = headers {
-                    self.handle.set("http-header-fields", &h);
-                } else {
-                    self.handle.set("http-header-fields", "");
+                self.handle.set("http-header-fields", "");
+                for field in &headers {
+                    self.handle
+                        .command(&["change-list", "http-header-fields", "append", field]);
                 }
                 self.handle
                     .set("volume", &format!("{}", (self.volume * 100.0).round()));
@@ -575,44 +575,6 @@ fn clamped_pixel_size(size: (f32, f32), dpi_x: f32, dpi_y: f32) -> (u32, u32) {
     let w = ((size.0.max(0.0) * scale_x).round() as u32).clamp(2, MAX_RENDER_WIDTH);
     let h = ((size.1.max(0.0) * scale_y).round() as u32).clamp(2, MAX_RENDER_HEIGHT);
     (w, h)
-}
-
-fn format_http_headers(value: Option<&JsonValue>) -> Option<String> {
-    let value = value?;
-    let sanitize = |s: &str| s.replace(['\0', '\r', '\n'], "");
-    let mut entries = Vec::new();
-    if let Some(map) = value.as_object() {
-        for (k, v) in map {
-            if let Some(val) = v.as_str() {
-                let k = sanitize(k).trim().to_owned();
-                let val = sanitize(val).trim().to_owned();
-                if !k.is_empty() && !val.is_empty() {
-                    entries.push(format!("{k}: {val}"));
-                }
-            }
-        }
-    } else if let Some(list) = value.as_array() {
-        for item in list {
-            if let Some(line) = item.as_str() {
-                let line = sanitize(line).trim().to_owned();
-                if !line.is_empty() {
-                    entries.push(line);
-                }
-            } else if let Some(pair) = item.as_array()
-                && let (Some(k), Some(v)) = (
-                    pair.first().and_then(JsonValue::as_str),
-                    pair.get(1).and_then(JsonValue::as_str),
-                )
-            {
-                let k = sanitize(k).trim().to_owned();
-                let v = sanitize(v).trim().to_owned();
-                if !k.is_empty() && !v.is_empty() {
-                    entries.push(format!("{k}: {v}"));
-                }
-            }
-        }
-    }
-    (!entries.is_empty()).then(|| entries.join(","))
 }
 
 fn create_d2d_bitmap(
@@ -980,7 +942,7 @@ impl NativeComponent for Mpv {
                             .collect()
                     })
                     .unwrap_or_default();
-                let headers = format_http_headers(source.get("headers"));
+                let headers = crate::player::mpv_config::parse_http_headers(source.get("headers"));
                 self.send(VideoCmd::Source {
                     url,
                     start_ms,
@@ -1073,18 +1035,18 @@ mod tests {
     }
 
     #[test]
-    fn format_http_headers_accepts_objects_and_arrays_and_strips_crlf() {
+    fn parse_http_headers_accepts_objects_and_arrays_and_preserves_commas() {
         let obj = json!({ "Authorization": "Bearer tok\r\nX-Injected: 1" });
         assert_eq!(
-            format_http_headers(Some(&obj)).as_deref(),
-            Some("Authorization: Bearer tokX-Injected: 1")
+            crate::player::mpv_config::parse_http_headers(Some(&obj)),
+            vec!["Authorization: Bearer tokX-Injected: 1".to_owned()]
         );
-        let arr = json!([["X-Test", "abc"], "User-Agent: Remux"]);
+        let arr = json!([["X-Test", "a,b"], "User-Agent: Remux"]);
         assert_eq!(
-            format_http_headers(Some(&arr)).as_deref(),
-            Some("X-Test: abc,User-Agent: Remux")
+            crate::player::mpv_config::parse_http_headers(Some(&arr)),
+            vec!["X-Test: a,b".to_owned(), "User-Agent: Remux".to_owned()]
         );
-        assert_eq!(format_http_headers(None), None);
+        assert!(crate::player::mpv_config::parse_http_headers(None).is_empty());
     }
 
     #[test]

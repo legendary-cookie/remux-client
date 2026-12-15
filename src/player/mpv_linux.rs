@@ -632,6 +632,10 @@ impl NativeComponent for Mpv {
                     .unwrap_or_default();
                 *player.failed.borrow_mut() = None;
                 player.file_loaded.set(false);
+                player.set("http-header-fields", "");
+                for field in crate::player::mpv_config::parse_http_headers(source.get("headers")) {
+                    player.command(&["change-list", "http-header-fields", "append", &field]);
+                }
                 player.set("volume", &format!("{}", (self.volume * 100.0).round()));
                 player.set("mute", if self.muted { "yes" } else { "no" });
                 player.set("speed", &self.rate.to_string());

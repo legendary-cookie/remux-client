@@ -224,6 +224,16 @@ async fn playback_source(
     Ok((info.play_session_id, sources.swap_remove(at)))
 }
 
+/// Chooses the external text subtitle delivery format: raw `"ass"` for ASS/SSA tracks on native
+/// desktop `mpv` so `libass` preserves full styling, `"vtt"` everywhere else (Web, Android, Cast).
+pub fn subtitle_delivery_format(codec: &str, mpv_native: bool) -> &'static str {
+    if mpv_native && matches!(codec.trim().to_ascii_lowercase().as_str(), "ass" | "ssa") {
+        "ass"
+    } else {
+        "vtt"
+    }
+}
+
 /// Asks the server how to play `item` on this device, and what the version has in it. An
 /// `audio` index asks for that track, which can mean a transcode.
 pub async fn resolve(
@@ -304,6 +314,8 @@ pub async fn resolve(
     // does as the profile says), and only of the file as it is. The rest of the text ones come as
     // WebVTT, and the pictures can only be burned into the video.
     let direct = kind == StreamKind::Direct;
+    let mpv_native =
+        cfg!(any(target_os = "windows", target_os = "linux", target_os = "macos")) && capabilities.native;
     let in_file = |s: &sdks::MediaStream| {
         let codec = s.codec.as_deref().unwrap_or("");
         if s.is_text_subtitle_stream() {
@@ -334,7 +346,10 @@ pub async fn resolve(
                 label: enrich_track_label(base, s.is_forced, s.is_hearing_impaired),
                 language: s.language.clone(),
                 url: if text && !in_the_file {
-                    server.subtitle_url(item.id, media_source.id, s.index).to_string()
+                    let format = subtitle_delivery_format(s.codec.as_deref().unwrap_or(""), mpv_native);
+                    server
+                        .subtitle_url_for_format(item.id, media_source.id, s.index, format)
+                        .to_string()
                 } else {
                     String::new()
                 },
@@ -507,6 +522,8 @@ mod tests {
             transcoding_reasons: vec![],
             probe_unverified: false,
             required_http_headers: vec![],
+            provenance: crate::media::StreamProvenance::default(),
+            media_attachments: vec![],
         }
     }
 
@@ -600,5 +617,22 @@ mod tests {
         assert_eq!(enrich_track_label("English".to_owned(), false, true), "English [SDH]");
         assert_eq!(enrich_track_label("English (Forced)".to_owned(), true, false), "English (Forced)");
         assert_eq!(enrich_track_label("English SDH".to_owned(), false, true), "English SDH");
+    }
+
+    #[test]
+    fn subtitle_delivery_format_preserves_ass_ssa_for_mpv_only() {
+        assert_eq!(subtitle_delivery_format("ass", true), "ass");
+        assert_eq!(subtitle_delivery_format("ASS", true), "ass");
+        assert_eq!(subtitle_delivery_format("ssa", true), "ass");
+        assert_eq!(subtitle_delivery_format(" SSA ", true), "ass");
+        assert_eq!(subtitle_delivery_format("srt", true), "vtt");
+        assert_eq!(subtitle_delivery_format("subrip", true), "vtt");
+        assert_eq!(subtitle_delivery_format("vtt", true), "vtt");
+        assert_eq!(subtitle_delivery_format("", true), "vtt");
+
+        // Non-mpv platforms (Web, Android ExoPlayer, Chromecast) always receive WebVTT.
+        assert_eq!(subtitle_delivery_format("ass", false), "vtt");
+        assert_eq!(subtitle_delivery_format("ssa", false), "vtt");
+        assert_eq!(subtitle_delivery_format("srt", false), "vtt");
     }
 }

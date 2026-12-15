@@ -147,6 +147,290 @@ impl From<sdks::MediaStreamType> for MediaStreamType {
     }
 }
 
+#[derive(Hash, Eq, PartialEq, Debug, Clone, Copy)]
+pub enum SourceKind {
+    Local,
+    Debrid,
+    Usenet,
+    Torrent,
+    Http,
+}
+
+#[derive(Hash, Eq, PartialEq, Debug, Clone, Default)]
+pub struct StreamProvenance {
+    pub kind: Option<SourceKind>,
+    pub cached: Option<bool>,
+    pub addon: Option<String>,
+    pub release_group: Option<String>,
+    pub seeders: Option<u32>,
+}
+
+#[allow(dead_code)]
+#[derive(Hash, Eq, PartialEq, Debug, Clone)]
+pub struct SubtitleAttachment {
+    pub index: i64,
+    pub filename: String,
+    pub delivery_url: Option<String>,
+}
+
+fn json_str<'a>(obj: &'a serde_json::Map<String, serde_json::Value>, keys: &[&str]) -> Option<&'a str> {
+    keys.iter()
+        .find_map(|key| obj.get(*key).and_then(serde_json::Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn json_bool(obj: &serde_json::Map<String, serde_json::Value>, keys: &[&str]) -> Option<bool> {
+    keys.iter()
+        .find_map(|key| obj.get(*key).and_then(serde_json::Value::as_bool))
+}
+
+fn classify_kind_str(raw: &str) -> Option<SourceKind> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "local" | "file" | "disk" => Some(SourceKind::Local),
+        "debrid" | "rd" | "real-debrid" | "realdebrid" | "ad" | "alldebrid" | "pm" | "premiumize" | "tb"
+        | "torbox" | "dl" | "debrid-link" | "debridlink" | "ed" | "easydebrid" | "oc" | "offcloud"
+        | "pikpak" => Some(SourceKind::Debrid),
+        "usenet" | "nzb" | "easynews" | "sabnzbd" | "nzbget" | "nzbdav" | "torbox-usenet" => Some(SourceKind::Usenet),
+        "torrent" | "p2p" | "magnet" => Some(SourceKind::Torrent),
+        "http" | "https" | "direct" | "web" | "webdav" | "opendal" | "rtsp" => Some(SourceKind::Http),
+        _ => None,
+    }
+}
+
+fn classify_descriptor(descriptor: &serde_json::Value) -> Option<SourceKind> {
+    if let Some(name) = descriptor.as_str() {
+        return classify_kind_str(name);
+    }
+    let obj = descriptor.as_object()?;
+    if obj.contains_key("Local") || obj.contains_key("local") {
+        Some(SourceKind::Local)
+    } else if obj.contains_key("Torrent") || obj.contains_key("torrent") {
+        Some(SourceKind::Torrent)
+    } else if obj.contains_key("Http")
+        || obj.contains_key("http")
+        || obj.contains_key("Opendal")
+        || obj.contains_key("opendal")
+        || obj.contains_key("Rtsp")
+        || obj.contains_key("rtsp")
+    {
+        Some(SourceKind::Http)
+    } else {
+        None
+    }
+}
+
+fn is_non_group_token(token: &str) -> bool {
+    matches!(
+        token.to_ascii_lowercase().as_str(),
+        "dl" | "rip"
+            | "ray"
+            | "hd"
+            | "ma"
+            | "hr"
+            | "hra"
+            | "es"
+            | "ac3"
+            | "eac3"
+            | "ddp"
+            | "dd"
+            | "aac"
+            | "flac"
+            | "opus"
+            | "pcm"
+            | "truehd"
+            | "atmos"
+            | "hevc"
+            | "avc"
+            | "av1"
+            | "x264"
+            | "x265"
+            | "h264"
+            | "h265"
+            | "264"
+            | "265"
+            | "hdr"
+            | "hdr10"
+            | "sdr"
+            | "dv"
+            | "dovi"
+            | "hlg"
+            | "remux"
+            | "bluray"
+            | "webrip"
+            | "webdl"
+            | "hdtv"
+            | "proper"
+            | "repack"
+            | "extended"
+            | "unrated"
+            | "imax"
+            | "4k"
+            | "2160p"
+            | "1440p"
+            | "1080p"
+            | "720p"
+            | "480p"
+            | "sd"
+            | "mkv"
+            | "mp4"
+            | "avi"
+            | "m4v"
+            | "ts"
+            | "web"
+    )
+}
+
+fn strip_video_extension(input: &str) -> &str {
+    const EXTS: [&str; 11] = [
+        ".mkv", ".mp4", ".m4v", ".avi", ".ts", ".m2ts", ".mov", ".webm", ".mpg", ".mpeg", ".wmv",
+    ];
+    let lower = input.to_ascii_lowercase();
+    for ext in EXTS {
+        if lower.ends_with(ext) {
+            return &input[..input.len() - ext.len()];
+        }
+    }
+    input
+}
+
+fn extract_release_group(input: &str) -> Option<String> {
+    let base = input.rsplit(['/', '\\']).next().unwrap_or(input).trim();
+    if base.is_empty() {
+        return None;
+    }
+    let stem = strip_video_extension(base).trim();
+    if let Some((_, right)) = stem.rsplit_once('-') {
+        let candidate = right
+            .trim()
+            .split(|c: char| c.is_whitespace() || c == '[' || c == '(' || c == '{')
+            .next()
+            .unwrap_or("")
+            .trim_matches('.');
+        if (2..=24).contains(&candidate.len())
+            && candidate.bytes().all(|b| b.is_ascii_alphanumeric())
+            && candidate.bytes().any(|b| b.is_ascii_alphabetic())
+            && !is_non_group_token(candidate)
+        {
+            return Some(candidate.to_owned());
+        }
+    }
+    if let Some(rest) = stem.strip_prefix('[')
+        && let Some((group, _)) = rest.split_once(']')
+    {
+        let group = group.trim();
+        if (2..=24).contains(&group.len())
+            && group.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            && group.bytes().any(|b| b.is_ascii_alphabetic())
+            && !is_non_group_token(group)
+        {
+            return Some(group.to_owned());
+        }
+    }
+    None
+}
+
+fn is_recognized_debrid_name(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "debrid"
+            | "rd"
+            | "real-debrid"
+            | "realdebrid"
+            | "ad"
+            | "alldebrid"
+            | "pm"
+            | "premiumize"
+            | "tb"
+            | "torbox"
+            | "dl"
+            | "debrid-link"
+            | "debridlink"
+            | "ed"
+            | "easydebrid"
+            | "oc"
+            | "offcloud"
+            | "pikpak"
+    ) || lower.contains("debrid")
+        || lower.contains("real-debrid")
+        || lower.contains("alldebrid")
+        || lower.contains("premiumize")
+        || lower.contains("torbox")
+        || lower.contains("offcloud")
+        || lower.contains("pikpak")
+}
+
+/// Parses stream provenance metadata from Remux `MediaSourceInfo.remux.provider_info` JSON
+/// (backed by `remux-server`'s `StreamInfo::to_public_json`), consulting `protocol` alongside
+/// `is_remote` so HTTP streams are never mislabeled `Local` and arbitrary providers are never
+/// mislabeled `Debrid`.
+pub fn parse_provenance(
+    provider_info: Option<&serde_json::Value>,
+    source_name: &str,
+    is_remote: bool,
+    protocol: sdks::MediaProtocol,
+) -> StreamProvenance {
+    let obj = provider_info.and_then(serde_json::Value::as_object);
+
+    let cached = obj.and_then(|o| json_bool(o, &["service_cached", "cached", "is_cached"]));
+    let seeders = obj
+        .and_then(|o| o.get("seeders"))
+        .and_then(|v| v.as_u64().or_else(|| v.as_i64().and_then(|n| u64::try_from(n).ok())))
+        .and_then(|n| u32::try_from(n).ok());
+
+    let explicit_kind = obj
+        .and_then(|o| json_str(o, &["source_type", "kind"]))
+        .and_then(classify_kind_str);
+    let descriptor_kind = obj.and_then(|o| o.get("descriptor")).and_then(classify_descriptor);
+    let service_str = obj.and_then(|o| json_str(o, &["service_id", "service", "provider"]));
+    let addon_or_source_str = obj.and_then(|o| json_str(o, &["stream_addon", "addon", "source"]));
+    let is_local_protocol = !is_remote && protocol == sdks::MediaProtocol::File;
+    let has_usenet = obj.is_some_and(|o| {
+        json_str(o, &["nzb_url", "usenet_guid"]).is_some()
+            || service_str.and_then(classify_kind_str) == Some(SourceKind::Usenet)
+    });
+    let recognized_debrid = service_str.is_some_and(is_recognized_debrid_name)
+        || addon_or_source_str.is_some_and(is_recognized_debrid_name);
+    let has_debrid = !has_usenet
+        && (recognized_debrid || (cached.is_some() && !is_local_protocol));
+    let has_torrent = obj.is_some_and(|o| json_str(o, &["torrent_info_hash"]).is_some())
+        || seeders.is_some_and(|s| s > 0);
+
+    let kind = if let Some(k) = explicit_kind {
+        Some(k)
+    } else if matches!(descriptor_kind, Some(SourceKind::Local | SourceKind::Torrent)) {
+        descriptor_kind
+    } else if has_usenet {
+        Some(SourceKind::Usenet)
+    } else if has_debrid {
+        Some(SourceKind::Debrid)
+    } else if has_torrent {
+        Some(SourceKind::Torrent)
+    } else if let Some(k) = descriptor_kind {
+        Some(k)
+    } else if is_local_protocol {
+        Some(SourceKind::Local)
+    } else {
+        Some(SourceKind::Http)
+    };
+
+    let addon = obj
+        .and_then(|o| json_str(o, &["stream_addon", "addon", "source", "provider", "service", "service_id", "usenet_indexer"]))
+        .map(str::to_owned);
+
+    let release_group = obj
+        .and_then(|o| json_str(o, &["release_group", "group"]))
+        .map(str::to_owned)
+        .or_else(|| {
+            obj.and_then(|o| json_str(o, &["filename"]))
+                .and_then(extract_release_group)
+        })
+        .or_else(|| extract_release_group(source_name));
+
+    StreamProvenance { kind, cached, addon, release_group, seeders }
+}
+
 #[derive(Hash, Eq, PartialEq, Debug, Clone)]
 pub struct MediaSource {
     pub id: Uuid,
@@ -167,6 +451,11 @@ pub struct MediaSource {
     /// The headers a request for its stream must carry, sorted by name (so equal sources are
     /// equal, and hash alike).
     pub required_http_headers: Vec<(String, String)>,
+    /// Parsed provenance (local vs debrid/usenet/torrent, cache state, addon, release group, seeders).
+    pub provenance: StreamProvenance,
+    /// Attached container files (e.g. MKV fonts for ASS/SSA subtitles).
+    #[allow(dead_code)]
+    pub media_attachments: Vec<SubtitleAttachment>,
 }
 
 impl MediaSource {
@@ -205,9 +494,26 @@ impl From<sdks::MediaSourceInfo> for MediaSource {
         let transcoding_reasons = info.transcoding_reasons.0.iter().map(|reason| reason.name().to_owned()).collect();
         let mut required_http_headers: Vec<(String, String)> = info.required_http_headers.unwrap_or_default().into_iter().collect();
         required_http_headers.sort();
+        let name = info.name.unwrap_or_default();
+        let provenance = parse_provenance(
+            info.remux.as_ref().and_then(|r| r.provider_info.as_ref()),
+            &name,
+            info.is_remote,
+            info.protocol,
+        );
+        let media_attachments = info
+            .media_attachments
+            .unwrap_or_default()
+            .into_iter()
+            .map(|a| SubtitleAttachment {
+                index: a.index,
+                filename: a.file_name.unwrap_or_default(),
+                delivery_url: a.delivery_url,
+            })
+            .collect();
         MediaSource {
             id: info.id,
-            name: info.name.unwrap_or_default(),
+            name,
             media_streams: info
                 .media_streams
                 .into_iter()
@@ -220,6 +526,8 @@ impl From<sdks::MediaSourceInfo> for MediaSource {
             transcoding_reasons,
             probe_unverified,
             required_http_headers,
+            provenance,
+            media_attachments,
         }
     }
 }
@@ -308,6 +616,7 @@ pub struct UserData {
     pub play_count: i32,
     pub is_favorite: bool,
     pub is_watched: bool,
+    pub likes: Option<bool>,
 }
 
 impl From<sdks::UserItemDataDto> for UserData {
@@ -317,6 +626,7 @@ impl From<sdks::UserItemDataDto> for UserData {
             play_count: t.play_count,
             is_favorite: t.is_favorite,
             is_watched: t.played,
+            likes: t.likes,
         }
     }
 }
@@ -506,6 +816,10 @@ impl Media {
 
     pub fn is_ignored(&self) -> bool {
         self.ignored
+    }
+
+    pub fn likes(&self) -> Option<bool> {
+        self.user_data.as_ref().and_then(|d| d.likes)
     }
 
     pub fn formatted_runtime(&self) -> String {
@@ -973,5 +1287,98 @@ mod trailer_tests {
         assert_eq!(picture("http://youtube.com/watch?feature=share&v=t3vVEXGvo7Y"), at("t3vVEXGvo7Y"));
         assert_eq!(picture("https://youtu.be/_0kVb8-uRSI?t=3"), at("_0kVb8-uRSI"));
         assert_eq!(picture("https://vimeo.com/123"), None);
+    }
+
+    #[test]
+    fn parse_provenance_handles_remux_stream_info_shapes() {
+        use super::{parse_provenance, SourceKind};
+        use crate::sdks::MediaProtocol;
+        use serde_json::json;
+
+        // Cached Debrid from AIOStreams / remux-server StreamInfo::to_public_json
+        let debrid = json!({
+            "filename": "Show.S01E02.2160p.WEB-DL.DDP5.1.H.265-NTb.mkv",
+            "source": "AIOStreams",
+            "stream_addon": "Comet",
+            "service_id": "real-debrid",
+            "service_cached": true,
+            "seeders": 12
+        });
+        let p = parse_provenance(Some(&debrid), "Show 4K", true, MediaProtocol::Http);
+        assert_eq!(p.kind, Some(SourceKind::Debrid));
+        assert_eq!(p.cached, Some(true));
+        assert_eq!(p.addon.as_deref(), Some("Comet"));
+        assert_eq!(p.release_group.as_deref(), Some("NTb"));
+        assert_eq!(p.seeders, Some(12));
+
+        // Usenet via nzb_url / usenet_guid
+        let usenet = json!({
+            "filename": "Movie.2024.2160p.BluRay.REMUX.HEVC-FraMeSToR.mkv",
+            "source": "AIOStreams",
+            "usenet_guid": "abc123",
+            "usenet_indexer": "NZBgeek",
+            "service_cached": true
+        });
+        let p = parse_provenance(Some(&usenet), "Movie 4K", true, MediaProtocol::Http);
+        assert_eq!(p.kind, Some(SourceKind::Usenet));
+        assert_eq!(p.cached, Some(true));
+        assert_eq!(p.addon.as_deref(), Some("AIOStreams"));
+        assert_eq!(p.release_group.as_deref(), Some("FraMeSToR"));
+
+        // P2P Torrent with redacted Torrent descriptor and seeders
+        let torrent = json!({
+            "descriptor": { "Torrent": { "info_hash": "deadbeef", "file_hint": null, "file_idx": null, "trackers": [] } },
+            "filename": "Movie.2024.1080p.WEB-DL.x264-FLUX.mkv",
+            "source": "Torrentio",
+            "seeders": 42
+        });
+        let p = parse_provenance(Some(&torrent), "Torrentio 1080p", true, MediaProtocol::Http);
+        assert_eq!(p.kind, Some(SourceKind::Torrent));
+        assert_eq!(p.cached, None);
+        assert_eq!(p.addon.as_deref(), Some("Torrentio"));
+        assert_eq!(p.release_group.as_deref(), Some("FLUX"));
+        assert_eq!(p.seeders, Some(42));
+
+        // Local disk source without provider_info
+        let p = parse_provenance(None, "Movie.2024.1080p.WEB-DL-FLUX", false, MediaProtocol::File);
+        assert_eq!(p.kind, Some(SourceKind::Local));
+        assert_eq!(p.cached, None);
+        assert_eq!(p.addon, None);
+        assert_eq!(p.release_group.as_deref(), Some("FLUX"));
+
+        // HTTP protocol even with is_remote == false must NOT be mislabeled Local
+        let p = parse_provenance(None, "RemoteHTTP.mkv", false, MediaProtocol::Http);
+        assert_eq!(p.kind, Some(SourceKind::Http));
+
+        // Arbitrary provider name must NOT be mislabeled Debrid
+        let generic_provider = json!({
+            "provider": "MyWebDAV",
+            "filename": "Movie.2024.1080p-NTb.mkv"
+        });
+        let p = parse_provenance(Some(&generic_provider), "Movie", true, MediaProtocol::Http);
+        assert_eq!(p.kind, Some(SourceKind::Http));
+        assert_eq!(p.addon.as_deref(), Some("MyWebDAV"));
+
+        // Non-group hyphenated suffixes (WEB-DL, DTS-HD) are not misidentified as release groups
+        let p = parse_provenance(None, "Movie.2024.1080p.WEB-DL", false, MediaProtocol::File);
+        assert_eq!(p.release_group, None);
+        let p = parse_provenance(None, "Movie.2024.DTS-HD", false, MediaProtocol::File);
+        assert_eq!(p.release_group, None);
+
+        // Anime [Group] fallback and explicit release_group override
+        let explicit = json!({
+            "source_type": "debrid",
+            "is_cached": false,
+            "addon": "MediaFusion",
+            "release_group": "CustomGrp"
+        });
+        let p = parse_provenance(Some(&explicit), "Movie-NTb.mkv", true, MediaProtocol::Http);
+        assert_eq!(p.kind, Some(SourceKind::Debrid));
+        assert_eq!(p.cached, Some(false));
+        assert_eq!(p.addon.as_deref(), Some("MediaFusion"));
+        assert_eq!(p.release_group.as_deref(), Some("CustomGrp"));
+
+        let anime = parse_provenance(None, "[SubsPlease] Show - 01 (1080p).mkv", false, MediaProtocol::File);
+        assert_eq!(anime.release_group.as_deref(), Some("SubsPlease"));
     }
 }

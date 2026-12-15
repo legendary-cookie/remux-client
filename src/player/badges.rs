@@ -1,7 +1,7 @@
 //! Structured quality/capability badges and filter predicates for a title's versions
 //! (`MediaSource`), shared by the version picker sheet and binge-matching.
 
-use crate::media::{MediaSource, MediaStream, MediaStreamType};
+use crate::media::{MediaSource, MediaStream, MediaStreamType, SourceKind};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BadgeTone {
@@ -30,10 +30,19 @@ pub enum SourceFilter {
     Hd1080,
     Hdr,
     DirectPlay,
+    Cached,
+    Local,
 }
 
 impl SourceFilter {
-    pub const ALL: [Self; 4] = [Self::FourK, Self::Hd1080, Self::Hdr, Self::DirectPlay];
+    pub const ALL: [Self; 6] = [
+        Self::FourK,
+        Self::Hd1080,
+        Self::Hdr,
+        Self::DirectPlay,
+        Self::Cached,
+        Self::Local,
+    ];
 
     pub fn label(&self) -> &'static str {
         match self {
@@ -41,6 +50,8 @@ impl SourceFilter {
             Self::Hd1080 => "1080p",
             Self::Hdr => "HDR",
             Self::DirectPlay => "Direct Play",
+            Self::Cached => "Cached",
+            Self::Local => "Local",
         }
     }
 
@@ -50,6 +61,8 @@ impl SourceFilter {
             Self::Hd1080 => resolution_label(source) == Some("1080p"),
             Self::Hdr => hdr_label(source).is_some(),
             Self::DirectPlay => source.supports_direct_play,
+            Self::Cached => source.provenance.cached == Some(true),
+            Self::Local => source.provenance.kind == Some(SourceKind::Local),
         }
     }
 }
@@ -106,7 +119,52 @@ pub fn source_badges(source: &MediaSource) -> Vec<Badge> {
         badges.push(Badge::new("Unverified", BadgeTone::Muted));
     }
 
+    let kind_label = match source.provenance.kind {
+        Some(SourceKind::Local) => {
+            badges.push(Badge::new("Local", BadgeTone::Accent));
+            Some("Local")
+        }
+        Some(SourceKind::Debrid) => {
+            badges.push(Badge::new("Debrid", BadgeTone::Neutral));
+            Some("Debrid")
+        }
+        Some(SourceKind::Usenet) => {
+            badges.push(Badge::new("Usenet", BadgeTone::Neutral));
+            Some("Usenet")
+        }
+        Some(SourceKind::Torrent) => {
+            badges.push(Badge::new("Torrent", BadgeTone::Neutral));
+            Some("Torrent")
+        }
+        Some(SourceKind::Http) | None => None,
+    };
+    match source.provenance.cached {
+        Some(true) => badges.push(Badge::new("Cached", BadgeTone::Accent)),
+        Some(false) => badges.push(Badge::new("Uncached", BadgeTone::Warn)),
+        None => {}
+    }
+    if let Some(addon) = source.provenance.addon.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        && !kind_label.is_some_and(|k| k.eq_ignore_ascii_case(addon))
+    {
+        badges.push(Badge::new(truncate_badge_label(addon, 20), BadgeTone::Muted));
+    }
+    if let Some(seeds) = source.provenance.seeders.filter(|&n| n > 0) {
+        badges.push(Badge::new(format!("{seeds} seeds"), BadgeTone::Muted));
+    }
+
     badges
+}
+
+fn truncate_badge_label(raw: &str, max_chars: usize) -> String {
+    let mut chars = raw.chars();
+    let taken: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        let mut short: String = raw.chars().take(max_chars.saturating_sub(1)).collect();
+        short.push('…');
+        short
+    } else {
+        taken
+    }
 }
 
 fn primary_video(source: &MediaSource) -> Option<&MediaStream> {
@@ -354,6 +412,8 @@ mod tests {
             transcoding_reasons: Vec::new(),
             probe_unverified: false,
             required_http_headers: Vec::new(),
+            provenance: crate::media::StreamProvenance::default(),
+            media_attachments: Vec::new(),
         }
     }
 
@@ -522,5 +582,62 @@ mod tests {
         assert!(!matches_filters(&s4k, &[SourceFilter::Hd1080]));
         assert!(matches_filters(&s1080, &[SourceFilter::Hd1080]));
         assert!(!matches_filters(&s1080, &[SourceFilter::Hd1080, SourceFilter::DirectPlay]));
+    }
+
+    #[test]
+    fn provenance_badges_and_cached_local_filters() {
+        use crate::media::StreamProvenance;
+
+        let mut local = base_source("Local 4K", vec![]);
+        local.provenance = StreamProvenance {
+            kind: Some(SourceKind::Local),
+            cached: None,
+            addon: Some("Local".to_owned()),
+            release_group: Some("NTb".to_owned()),
+            seeders: None,
+        };
+        let local_badges = source_badges(&local);
+        assert!(local_badges.contains(&Badge::new("Local", BadgeTone::Accent)));
+        // Addon "Local" should not duplicate the "Local" source-kind badge.
+        assert_eq!(local_badges.iter().filter(|b| b.label == "Local").count(), 1);
+
+        let mut debrid_cached = base_source("RD Cached", vec![]);
+        debrid_cached.provenance = StreamProvenance {
+            kind: Some(SourceKind::Debrid),
+            cached: Some(true),
+            addon: Some("VeryLongAIOStreamsAddonName".to_owned()),
+            release_group: Some("FLUX".to_owned()),
+            seeders: Some(0),
+        };
+        let rd_badges = source_badges(&debrid_cached);
+        assert!(rd_badges.contains(&Badge::new("Debrid", BadgeTone::Neutral)));
+        assert!(rd_badges.contains(&Badge::new("Cached", BadgeTone::Accent)));
+        assert!(!rd_badges.iter().any(|b| b.label.contains("seeds")));
+        let addon_badge = rd_badges.iter().find(|b| b.label.starts_with("VeryLong")).unwrap();
+        assert!(addon_badge.label.chars().count() <= 20);
+        assert!(addon_badge.label.ends_with('…'));
+
+        let mut torrent_uncached = base_source("Torrent Uncached", vec![]);
+        torrent_uncached.provenance = StreamProvenance {
+            kind: Some(SourceKind::Torrent),
+            cached: Some(false),
+            addon: Some("Torrentio".to_owned()),
+            release_group: None,
+            seeders: Some(42),
+        };
+        let t_badges = source_badges(&torrent_uncached);
+        assert!(t_badges.contains(&Badge::new("Torrent", BadgeTone::Neutral)));
+        assert!(t_badges.contains(&Badge::new("Uncached", BadgeTone::Warn)));
+        assert!(t_badges.contains(&Badge::new("Torrentio", BadgeTone::Muted)));
+        assert!(t_badges.contains(&Badge::new("42 seeds", BadgeTone::Muted)));
+
+        let list = vec![local.clone(), debrid_cached.clone(), torrent_uncached.clone()];
+        let filters = available_filters(&list);
+        assert!(filters.contains(&SourceFilter::Cached));
+        assert!(filters.contains(&SourceFilter::Local));
+        assert!(matches_filters(&debrid_cached, &[SourceFilter::Cached]));
+        assert!(!matches_filters(&torrent_uncached, &[SourceFilter::Cached]));
+        assert!(matches_filters(&local, &[SourceFilter::Local]));
+        assert!(!matches_filters(&debrid_cached, &[SourceFilter::Local]));
     }
 }

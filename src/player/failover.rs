@@ -130,21 +130,27 @@ pub struct BingeSignature {
     pub video_codec: Option<String>,
     pub audio_codec: Option<String>,
     pub container: Option<String>,
+    pub release_group: Option<String>,
+    pub addon: Option<String>,
 }
 
 impl BingeSignature {
     pub fn from_source(source: &MediaSource) -> Self {
+        let norm = |value: &Option<String>| {
+            value
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_ascii_lowercase)
+        };
         Self {
             resolution: resolution_label(source).map(str::to_owned),
             hdr: hdr_label(source),
             video_codec: video_codec_label(source),
             audio_codec: primary_audio_codec_label(source),
-            container: source
-                .container
-                .as_deref()
-                .map(str::trim)
-                .filter(|c| !c.is_empty())
-                .map(str::to_ascii_lowercase),
+            container: norm(&source.container),
+            release_group: norm(&source.provenance.release_group),
+            addon: norm(&source.provenance.addon),
         }
     }
 
@@ -153,10 +159,16 @@ impl BingeSignature {
         if self.resolution.is_some() && self.resolution == other.resolution {
             total += 40;
         }
+        if self.release_group.is_some() && self.release_group == other.release_group {
+            total += 40;
+        }
         if self.hdr.is_some() && self.hdr == other.hdr {
             total += 30;
         }
         if self.video_codec.is_some() && self.video_codec == other.video_codec {
+            total += 20;
+        }
+        if self.addon.is_some() && self.addon == other.addon {
             total += 20;
         }
         if self.audio_codec.is_some() && self.audio_codec == other.audio_codec {
@@ -287,6 +299,8 @@ mod tests {
             transcoding_reasons: Vec::new(),
             probe_unverified: false,
             required_http_headers: Vec::new(),
+            provenance: crate::media::StreamProvenance::default(),
+            media_attachments: Vec::new(),
         }
     }
 
@@ -453,5 +467,80 @@ mod tests {
         // Empty sources also score 0 -> None.
         let empty = named("empty");
         assert_eq!(best_binge_match(&BingeSignature::from_source(&empty), &[named("other")]), None);
+    }
+
+    #[test]
+    fn binge_signature_locks_onto_release_group_and_addon() {
+        use crate::media::{SourceKind, StreamProvenance};
+
+        let mut ep1 = make_source(
+            Uuid::new_v4(),
+            "Show.S01E01.2160p.WEB-DL-FLUX.mkv",
+            Some(3840),
+            Some(2160),
+            Some(8),
+            Some("hevc"),
+            Some("eac3"),
+            Some("mkv"),
+        );
+        ep1.provenance = StreamProvenance {
+            kind: Some(SourceKind::Debrid),
+            cached: Some(true),
+            addon: Some("Comet".to_owned()),
+            release_group: Some("FLUX".to_owned()),
+            seeders: None,
+        };
+        let sig = BingeSignature::from_source(&ep1);
+
+        let mut ep2_other_group = make_source(
+            Uuid::new_v4(),
+            "Show.S01E02.2160p.WEB-DL-NTb.mkv",
+            Some(3840),
+            Some(2160),
+            Some(8),
+            Some("hevc"),
+            Some("eac3"),
+            Some("mkv"),
+        );
+        ep2_other_group.provenance = StreamProvenance {
+            kind: Some(SourceKind::Debrid),
+            cached: Some(true),
+            addon: Some("Comet".to_owned()),
+            release_group: Some("NTb".to_owned()),
+            seeders: None,
+        };
+
+        let mut ep2_same_group_other_addon = make_source(
+            Uuid::new_v4(),
+            "Show.S01E02.2160p.WEB-DL-FLUX.mkv",
+            Some(3840),
+            Some(2160),
+            Some(8),
+            Some("hevc"),
+            Some("eac3"),
+            Some("mkv"),
+        );
+        ep2_same_group_other_addon.provenance = StreamProvenance {
+            kind: Some(SourceKind::Debrid),
+            cached: Some(true),
+            addon: Some("Torrentio".to_owned()),
+            release_group: Some("flux".to_owned()),
+            seeders: None,
+        };
+
+        let mut ep2_exact = ep2_same_group_other_addon.clone();
+        ep2_exact.id = Uuid::new_v4();
+        ep2_exact.provenance.addon = Some("comet".to_owned());
+
+        // Same release group outweighs same addon alone.
+        assert_eq!(
+            best_binge_match(&sig, &[ep2_other_group.clone(), ep2_same_group_other_addon.clone()]),
+            Some(1)
+        );
+        // Same release group + same addon beats same release group alone.
+        assert_eq!(
+            best_binge_match(&sig, &[ep2_other_group, ep2_same_group_other_addon, ep2_exact]),
+            Some(2)
+        );
     }
 }

@@ -8,7 +8,7 @@ use nsh_icon_phosphor::Phosphor;
 
 use crate::components::{media_grid, media_row, page_header};
 use crate::hooks::server;
-use crate::media::{CardVariant, Genre, MediaType, Sort};
+use crate::media::{CardVariant, Genre, Media, MediaType, Sort};
 use crate::nav;
 use crate::server::{self as api, MediaQuery, WatchProvider};
 use crate::ui::{self, tokens::{glass, is_wide, motion}};
@@ -148,7 +148,17 @@ pub fn discover() -> AnyElement {
                     Vec::new()
                 };
                 untracked(move || {
-                    let header = header(chosen.clone(), offered.clone(), &state, sort, service_providers, types_open, genres_open, sort_open, searched);
+                    let header = header(
+                        chosen.clone(),
+                        offered.clone(),
+                        &state,
+                        sort,
+                        service_providers,
+                        types_open,
+                        genres_open,
+                        sort_open,
+                        searched,
+                    );
                     let searching = !state.search.trim().is_empty();
                     let genres: Vec<String> = state.genre.iter().map(|genre| genre.name.clone()).collect();
                     let tags: Vec<String> = state.provider.iter().map(|p| api::provider_tag(&p.name)).collect();
@@ -228,7 +238,8 @@ fn chip(label: impl Into<SharedString>, active: bool, on_press: impl Fn() + 'sta
         .child(text(label).text_sm().font_weight(FontWeight::MEDIUM).text_color(theme().foreground))
 }
 
-/// The top of the page: its title, the search field, and the chips.
+/// The top of the page: its title, the search field, the chips, and upcoming episodes when browsing.
+#[allow(clippy::too_many_arguments)]
 fn header(
     chosen: Vec<MediaType>,
     offered: Vec<(MediaType, &'static str)>,
@@ -347,6 +358,48 @@ fn header(
                     })),
             )
         }))
+        // Self-contained Upcoming episodes row when browsing (not searching): decoupled from the
+        // outer Discover grid so a late response never resets browse scroll/focus or rebuilds results.
+        .child((!searching).then(upcoming_section))
+}
+
+fn upcoming_section() -> impl IntoElement {
+    let upcoming = resource(
+        move || {
+            let srv = server();
+            Some((srv.address(), srv.user_id(), crate::refresh::pulls()))
+        },
+        |_, _| async { server().upcoming_episodes(16).await.map_err(|error| error.to_string()) },
+    );
+    dynamic(move || {
+        let items = upcoming.get().unwrap_or_default();
+        if items.is_empty() {
+            return view().into_element();
+        }
+        untracked(move || upcoming_row(items).into_element())
+    })
+}
+
+fn upcoming_row(items: Vec<Media>) -> View {
+    let (_, height) = ui::card_size(CardVariant::Landscape);
+    let gap = ui::card_gap();
+    let cards = items.into_iter().map(|item| {
+        let me = element_ref();
+        let media = stored(item);
+        ui::media_card(me, move || Some(media.with(|m| m.clone())), CardVariant::Landscape, nav::open_media)
+    });
+    view()
+        .pt_2()
+        .gap_3()
+        .test_id("upcoming-episodes")
+        .child(text("Upcoming episodes").text_lg().font_weight(FontWeight::SEMIBOLD).text_color(theme().foreground))
+        .child(
+            scroll()
+                .horizontal()
+                .scrollbar(false)
+                .h(px(height + 24.0))
+                .child(view().flex_row().gap(px(gap)).pb(px(8.0)).children(cards)),
+        )
 }
 
 /// The kinds to choose: added to what is chosen, or taken from it; the last one cannot go.
