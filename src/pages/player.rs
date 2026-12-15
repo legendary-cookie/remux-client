@@ -53,6 +53,9 @@ struct Request {
     media: Media,
     /// The version chosen; else the server's first.
     source: Option<MediaSource>,
+    /// Ranked versions in display order for failover (wired in Wave 1B).
+    #[allow(dead_code)]
+    queue: Vec<MediaSource>,
     audio: Option<i64>,
     /// A picture subtitle the server draws into the video.
     burned: Option<i64>,
@@ -65,7 +68,7 @@ struct Request {
 
 impl Request {
     fn of(media: Media) -> Self {
-        Self { media, source: None, audio: None, burned: None, subtitle: None, start_ms: None, transcode: false }
+        Self { media, source: None, queue: Vec::new(), audio: None, burned: None, subtitle: None, start_ms: None, transcode: false }
     }
 
     /// This again, from `at` (ms).
@@ -87,8 +90,14 @@ pub fn play(media: Media) {
 }
 
 /// Plays this version of `media` from where it was left.
+#[allow(dead_code)]
 pub fn play_source(media: Media, source: MediaSource) {
     start(Request { source: Some(source), ..Request::of(media) });
+}
+
+/// Plays this version of `media` from where it was left, keeping `queue` for failover.
+pub fn play_source_with_queue(media: Media, source: MediaSource, queue: Vec<MediaSource>) {
+    start(Request { source: Some(source), queue, ..Request::of(media) });
 }
 
 /// Closes the player when it is open (music starts).

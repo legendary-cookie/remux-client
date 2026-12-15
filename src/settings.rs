@@ -6,7 +6,11 @@ use serde::{Deserialize, Serialize};
 
 const SETTINGS_KEY: &str = "settings";
 
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(default)]
 pub struct Settings {
     /// Hide items that have been watched.
@@ -24,6 +28,48 @@ pub struct Settings {
     pub layout: Layout,
     /// Downloads also over mobile data, not only over Wi-Fi.
     pub downloads_on_mobile_data: bool,
+    /// Immediately play the top-ranked version instead of opening the version picker sheet.
+    pub auto_play_best: bool,
+    /// Automatically fail over to the next version in the queue when playback fails.
+    #[serde(default = "default_true")]
+    pub auto_failover: bool,
+    /// Automatically skip intro segments when detected.
+    pub auto_skip_intro: bool,
+    /// Automatically skip recap segments when detected.
+    pub auto_skip_recap: bool,
+    /// Automatically skip outro/credits segments when detected.
+    pub auto_skip_outro: bool,
+    /// Automatically skip commercial segments when detected.
+    pub auto_skip_commercial: bool,
+    /// Optional cap on streaming bitrate in Mbps.
+    pub max_bitrate_mbps: Option<u32>,
+    /// Show the playback diagnostics / stats overlay.
+    pub stats_overlay: bool,
+    /// Custom HTTP headers to send with stream requests.
+    pub custom_headers: Vec<(String, String)>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            filter_watched: false,
+            hdr_off: false,
+            auto_quality: false,
+            passthrough_off: false,
+            subtitles: SubtitleStyle::default(),
+            layout: Layout::default(),
+            downloads_on_mobile_data: false,
+            auto_play_best: false,
+            auto_failover: true,
+            auto_skip_intro: false,
+            auto_skip_recap: false,
+            auto_skip_outro: false,
+            auto_skip_commercial: false,
+            max_bitrate_mbps: None,
+            stats_overlay: false,
+            custom_headers: Vec::new(),
+        }
+    }
 }
 
 /// The app's layout: the TV's (seen from a couch: larger, the remote's menu) or the standard one,
@@ -215,5 +261,33 @@ mod tests {
         let settings: Settings = serde_json::from_str(r#"{"layout":"Desktop"}"#).unwrap();
         assert_eq!(settings.layout, Layout::Standard);
         assert_eq!(serde_json::to_string(&Layout::Standard).unwrap(), r#""Standard""#);
+    }
+
+    #[test]
+    fn old_settings_json_upgrades_with_auto_failover_enabled() {
+        let legacy = r#"{"filter_watched":true,"hdr_off":false,"layout":"Tv"}"#;
+        let settings: Settings = serde_json::from_str(legacy).unwrap();
+        assert!(settings.filter_watched);
+        assert_eq!(settings.layout, Layout::Tv);
+        assert!(settings.auto_failover);
+        assert!(!settings.auto_play_best);
+        assert!(!settings.auto_skip_intro);
+        assert!(!settings.auto_skip_recap);
+        assert!(!settings.auto_skip_outro);
+        assert!(!settings.auto_skip_commercial);
+        assert_eq!(settings.max_bitrate_mbps, None);
+        assert!(!settings.stats_overlay);
+        assert!(settings.custom_headers.is_empty());
+
+        // Explicit false overrides default_true, and full round-trip preserves values.
+        let mut custom = Settings::default();
+        assert!(custom.auto_failover);
+        custom.auto_failover = false;
+        custom.auto_play_best = true;
+        custom.max_bitrate_mbps = Some(40);
+        custom.custom_headers = vec![("X-Custom".to_owned(), "1".to_owned())];
+        let json = serde_json::to_string(&custom).unwrap();
+        let round_tripped: Settings = serde_json::from_str(&json).unwrap();
+        assert_eq!(round_tripped, custom);
     }
 }

@@ -152,6 +152,21 @@ pub struct MediaSource {
     pub id: Uuid,
     pub name: String,
     pub media_streams: Vec<MediaStream>,
+    /// The file's size in bytes, when the server knows it.
+    pub size: Option<i64>,
+    /// The whole file's bitrate (bits a second), when the server knows it.
+    pub bitrate: Option<i64>,
+    /// The container (`mkv`, `mp4`), as the server names it.
+    pub container: Option<String>,
+    /// Whether the server says this device can play the file as it is.
+    pub supports_direct_play: bool,
+    /// Why the server would transcode it, by the server's names (empty when it need not).
+    pub transcoding_reasons: Vec<String>,
+    /// Whether what is known of this version is a guess from its file name, not a probe of it.
+    pub probe_unverified: bool,
+    /// The headers a request for its stream must carry, sorted by name (so equal sources are
+    /// equal, and hash alike).
+    pub required_http_headers: Vec<(String, String)>,
 }
 
 impl MediaSource {
@@ -186,6 +201,10 @@ impl MediaSource {
 
 impl From<sdks::MediaSourceInfo> for MediaSource {
     fn from(info: sdks::MediaSourceInfo) -> Self {
+        let probe_unverified = info.is_filename_guess();
+        let transcoding_reasons = info.transcoding_reasons.0.iter().map(|reason| reason.name().to_owned()).collect();
+        let mut required_http_headers: Vec<(String, String)> = info.required_http_headers.unwrap_or_default().into_iter().collect();
+        required_http_headers.sort();
         MediaSource {
             id: info.id,
             name: info.name.unwrap_or_default(),
@@ -194,6 +213,13 @@ impl From<sdks::MediaSourceInfo> for MediaSource {
                 .into_iter()
                 .filter_map(|s| MediaStream::try_from(s).ok())
                 .collect(),
+            size: info.size,
+            bitrate: info.bitrate,
+            container: info.container.map(|container| container.to_string()),
+            supports_direct_play: info.supports_direct_play,
+            transcoding_reasons,
+            probe_unverified,
+            required_http_headers,
         }
     }
 }
@@ -207,6 +233,25 @@ pub struct MediaStream {
     pub bit_rate: Option<i64>,
     /// The Dolby Vision profile of a video, when it has one.
     pub dv_profile: Option<i64>,
+    pub width: Option<i64>,
+    pub height: Option<i64>,
+    /// The codec, as the server names it (`hevc`, `truehd`, `ass`).
+    pub codec: Option<String>,
+    /// The video's range, as Jellyfin names it (`SDR`, `HDR`).
+    pub video_range: Option<String>,
+    /// The video's range type, as Jellyfin names it (`HDR10`, `DOVIWithHDR10`, `HLG`).
+    pub video_range_type: Option<String>,
+    pub hdr10_plus: bool,
+    pub channels: Option<i64>,
+    pub channel_layout: Option<String>,
+    /// What spatial audio an audio track carries (`DolbyAtmos`), when it does.
+    pub audio_spatial_format: Option<String>,
+    pub language: Option<String>,
+    pub is_default: bool,
+    pub is_forced: bool,
+    pub is_hearing_impaired: bool,
+    /// The track in the title's original language.
+    pub is_original: bool,
 }
 
 impl TryFrom<sdks::MediaStream> for MediaStream {
@@ -220,6 +265,24 @@ impl TryFrom<sdks::MediaStream> for MediaStream {
             type_: stream.type_.into(),
             bit_rate: stream.bit_rate,
             dv_profile: stream.dv_profile,
+            width: stream.width,
+            height: stream.height,
+            codec: stream.codec,
+            video_range: stream.video_range.map(|range| match range {
+                sdks::VideoRange::Other => "Unknown",
+                sdks::VideoRange::Sdr => "SDR",
+                sdks::VideoRange::Hdr => "HDR",
+            }.to_owned()),
+            video_range_type: stream.video_range_type.map(|range| range.as_str().to_owned()),
+            hdr10_plus: stream.hdr10_plus_present_flag == Some(true),
+            channels: stream.channels,
+            channel_layout: stream.channel_layout,
+            audio_spatial_format: stream.audio_spatial_format,
+            language: stream.language,
+            is_default: stream.is_default,
+            is_forced: stream.is_forced,
+            is_hearing_impaired: stream.is_hearing_impaired,
+            is_original: stream.is_original,
         })
     }
 }

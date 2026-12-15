@@ -95,6 +95,11 @@ fn choices(media: Media, open: Signal<bool>, picking: Signal<bool>, first: Eleme
             open.set(false);
             crate::components::play_with_choice(to_play.clone());
         }));
+        let to_choose = media.clone();
+        rows.push(ui::menu_row(Some(Phosphor::Stack), "Choose version", false, move || {
+            open.set(false);
+            crate::components::choose_version(to_choose.clone());
+        }));
     }
     rows.extend([
         ui::menu_row(

@@ -2,13 +2,20 @@
 //! also when there is one (the viewer sees what plays); and, where there are Chromecasts, a part
 //! of its own to cast with (Remux's `CastSheet`).
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use nsh_base::{button, theme};
 use nsh_core::prelude::*;
 use nsh_icon::labeled_icon;
 use nsh_icon_phosphor::Phosphor;
 
 use crate::media::{Media, MediaSource, MediaType};
-use crate::ui::{self, tokens::{is_tv, motion}};
+use crate::player::badges::{available_filters, matches_filters, source_badges, Badge, BadgeTone, SourceFilter};
+use crate::ui::{self, tokens::{glass, is_tv, motion, positive, rating_star}};
+
+/// Monotonic token to cancel stale in-flight `auto_play_best` lookups when another title is played
+/// or the user opens the version sheet manually.
+static AUTO_PLAY_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// The title whose versions are asked about, and its versions once they are in.
 #[derive(Clone, Default, PartialEq)]
@@ -27,13 +34,9 @@ struct ForDownload {
 #[derive(Clone, Copy, Default, PartialEq)]
 struct CastOpen(bool);
 
-/// Plays `media`: a film or an episode after its version is chosen, anything else at once.
-pub fn play_with_choice(media: Media) {
-    // A download plays from the device: its one version, without asking the server.
-    if !matches!(media.media_type, MediaType::Movie | MediaType::Episode) || crate::downloads::playable(media.id).is_some() {
-        crate::pages::player::play(media);
-        return;
-    }
+/// Always opens the version picker sheet for `media`, even when `auto_play_best` is enabled.
+pub fn choose_version(media: Media) {
+    AUTO_PLAY_SEQ.fetch_add(1, Ordering::SeqCst);
     global::<ForDownload>().set(ForDownload::default());
     let choosing = global::<Choosing>();
     choosing.set(Choosing(Some((media.clone(), None))));
@@ -55,8 +58,36 @@ pub fn play_with_choice(media: Media) {
     });
 }
 
+/// Plays `media`: a film or an episode after its version is chosen (or immediately with the
+/// top-ranked version when `auto_play_best` is enabled), anything else at once.
+pub fn play_with_choice(media: Media) {
+    // A download plays from the device: its one version, without asking the server.
+    if !matches!(media.media_type, MediaType::Movie | MediaType::Episode) || crate::downloads::playable(media.id).is_some() {
+        crate::pages::player::play(media);
+        return;
+    }
+    if untracked(crate::settings::settings).auto_play_best {
+        let ticket = AUTO_PLAY_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+        crate::account::spawn_for_app(async move {
+            let server = untracked(crate::cast::playback_server).unwrap_or_else(crate::hooks::server);
+            let versions = server.media_sources(media.id).await.unwrap_or_default();
+            if AUTO_PLAY_SEQ.load(Ordering::SeqCst) != ticket {
+                return;
+            }
+            if let Some(first) = versions.first().cloned() {
+                crate::pages::player::play_source_with_queue(media, first, versions);
+            } else {
+                crate::pages::player::play(media);
+            }
+        });
+        return;
+    }
+    choose_version(media);
+}
+
 /// Downloads `media` after its version is chosen, as Play asks it (`downloads`).
 pub fn download_with_choice(media: Media) {
+    AUTO_PLAY_SEQ.fetch_add(1, Ordering::SeqCst);
     global::<ForDownload>().set(ForDownload { on: true, ..Default::default() });
     let choosing = global::<Choosing>();
     choosing.set(Choosing(Some((media.clone(), None))));
@@ -95,6 +126,109 @@ pub fn open_cast_sheet() {
 /// Whether there is a Chromecast to cast to (or one cast to): Play has its cast part then.
 pub fn can_cast() -> bool {
     !is_tv() && crate::cast::hub().with(|hub| !hub.devices.is_empty() || hub.active.is_some())
+}
+
+fn toggle_filter(active: Signal<Vec<SourceFilter>>, filter: SourceFilter) {
+    active.update(|list| {
+        if let Some(pos) = list.iter().position(|f| *f == filter) {
+            list.remove(pos);
+        } else {
+            if filter == SourceFilter::FourK {
+                list.retain(|f| *f != SourceFilter::Hd1080);
+            } else if filter == SourceFilter::Hd1080 {
+                list.retain(|f| *f != SourceFilter::FourK);
+            }
+            list.push(filter);
+        }
+    });
+}
+
+fn filter_chips(filters: Vec<SourceFilter>, active: Signal<Vec<SourceFilter>>) -> View {
+    view().flex_row().flex_wrap().gap_2().children(filters.into_iter().map(move |filter| {
+        let label = filter.label();
+        let chosen = move || active.with(|list| list.contains(&filter));
+        button()
+            .accessibility_label(label)
+            .h(px(32.0))
+            .px_3()
+            .items_center()
+            .justify_center()
+            .rounded_full()
+            .bg(move || if chosen() { theme().primary } else { glass() })
+            .border_1()
+            .border_color(theme().border)
+            .transition_colors()
+            .duration(motion::INSTANT)
+            .active(|s| s.scale(motion::PRESS_SCALE))
+            .focus_visible(|s| s.outline(px(3.0)).outline_offset(px(2.0)).outline_color(theme().ring))
+            .on_press(move || toggle_filter(active, filter))
+            .child(
+                text(label)
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(move || if chosen() { theme().primary_foreground } else { theme().foreground }),
+            )
+    }))
+}
+
+fn badge_pill(badge: Badge) -> View {
+    let (bg, fg) = match badge.tone {
+        BadgeTone::Highlight => (rating_star().opacity(0.20), rating_star()),
+        BadgeTone::Accent => (positive().opacity(0.22), positive()),
+        BadgeTone::Warn => (theme().destructive.opacity(0.20), theme().destructive),
+        BadgeTone::Neutral => (theme().accent, theme().foreground),
+        BadgeTone::Muted => (theme().muted, theme().muted_foreground),
+    };
+    view()
+        .px_2()
+        .py(px(2.0))
+        .rounded_full()
+        .bg(bg)
+        .child(text(badge.label).text_xs().font_weight(FontWeight::MEDIUM).text_color(fg))
+}
+
+fn version_row(me: Option<ElementRef>, source: &MediaSource, on_press: impl Fn() + 'static) -> AnyElement {
+    let title = source.title();
+    let badges = source_badges(source);
+    if badges.is_empty() {
+        let detail = source.subtitle().filter(|detail| *detail != title);
+        return ui::menu_choice_at(me, title, detail, false, on_press);
+    }
+    let title: SharedString = title.into();
+    let row = button();
+    let row = match me {
+        Some(me) => row.element_ref(&me),
+        None => row,
+    };
+    row
+        .flex_row()
+        .items_center()
+        .gap_3()
+        .px_4()
+        .py_3()
+        .min_h(px(56.0))
+        .text_color(theme().foreground)
+        .accessibility_label(title.clone())
+        .transition_colors()
+        .duration(motion::INSTANT)
+        .active(|s| s.bg(theme().accent))
+        .focus_visible(|s| {
+            if is_tv() {
+                s.bg(theme().primary).text_color(theme().primary_foreground)
+            } else {
+                s.bg(theme().accent)
+            }
+        })
+        .on_press(on_press)
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .gap_1()
+                .child(text(title).number_of_lines(1).text_size(px(17.0)).font_weight(FontWeight::SEMIBOLD))
+                .child(view().flex_row().flex_wrap().gap_1().children(badges.into_iter().map(badge_pill))),
+        )
+        .into_element()
 }
 
 /// The sheets, once for the app: in the shell.
@@ -138,31 +272,49 @@ pub fn play_choice_host() -> impl IntoElement {
                     if crate::ui::tokens::keys_now() {
                         set_timeout(std::time::Duration::from_millis(150), move || first.focus());
                     }
-                    let group = ui::menu_group(
-                        versions
-                            .into_iter()
-                            .enumerate()
-                            .map(|(at, source)| {
-                                let (title, detail) = (source.title(), source.subtitle().filter(|detail| *detail != source.title()));
-                                let media = media.clone();
-                                ui::menu_choice_at((at == 0).then_some(first), title, detail, false, move || {
-                                    if download {
-                                        start_download(media.clone(), source.clone());
-                                    } else {
-                                        choosing.set(Choosing(None));
-                                        crate::pages::player::play_source(media.clone(), source.clone());
-                                    }
+                    let filters = available_filters(&versions);
+                    let active_filters = signal(Vec::<SourceFilter>::new());
+                    let list = dynamic(move || {
+                        let active = active_filters.get();
+                        let filtered: Vec<MediaSource> = versions
+                            .iter()
+                            .filter(|source| matches_filters(source, &active))
+                            .cloned()
+                            .collect();
+                        if filtered.is_empty() {
+                            return ui::menu_note("No versions match the selected filters.").into_element();
+                        }
+                        let queue = filtered.clone();
+                        ui::menu_group(
+                            filtered
+                                .into_iter()
+                                .enumerate()
+                                .map(|(at, source)| {
+                                    let media = media.clone();
+                                    let queue = queue.clone();
+                                    let picked = source.clone();
+                                    version_row((at == 0).then_some(first), &source, move || {
+                                        if download {
+                                            start_download(media.clone(), picked.clone());
+                                        } else {
+                                            choosing.set(Choosing(None));
+                                            crate::pages::player::play_source_with_queue(media.clone(), picked.clone(), queue.clone());
+                                        }
+                                    })
                                 })
-                            })
-                            .collect(),
-                    );
+                                .collect(),
+                        )
+                        .into_element()
+                    });
+                    let chips = (!filters.is_empty()).then(|| filter_chips(filters, active_filters));
                     if !download {
-                        return group.into_element();
+                        return view().gap_3().child(chips).child(list).into_element();
                     }
                     view()
                         .gap_3()
                         .child(ui::menu_note("Which version to download: the file as it is, to watch without a connection."))
-                        .child(group)
+                        .child(chips)
+                        .child(list)
                         .child(purpose.error.map(ui::menu_note))
                         .into_element()
                 }
