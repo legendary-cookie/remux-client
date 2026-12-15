@@ -6,6 +6,10 @@
 
 #[cfg(target_os = "android")]
 pub mod android;
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+pub mod desktop;
+#[cfg(target_arch = "wasm32")]
+pub mod web;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -53,6 +57,42 @@ impl Repeat {
     }
 }
 
+/// Decodes a `repeat` command mode integer (`0` off, `1` all, `2` one).
+#[cfg_attr(not(any(target_os = "windows", target_os = "linux", target_arch = "wasm32")), allow(dead_code))]
+pub fn repeat_from_code(mode: i64) -> Repeat {
+    match mode {
+        1 => Repeat::All,
+        2 => Repeat::One,
+        _ => Repeat::Off,
+    }
+}
+
+/// Computes the next track index on natural track completion given `repeat`.
+#[cfg_attr(not(any(target_os = "windows", target_os = "linux", target_arch = "wasm32")), allow(dead_code))]
+pub fn next_index(current: usize, len: usize, repeat: Repeat) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    match repeat {
+        Repeat::One => Some(current.min(len - 1)),
+        Repeat::All => Some((current + 1) % len),
+        Repeat::Off => (current + 1 < len).then_some(current + 1),
+    }
+}
+
+/// Computes the previous track index given `repeat` (`None` means restart current track at 0).
+#[cfg_attr(not(any(target_os = "windows", target_os = "linux", target_arch = "wasm32")), allow(dead_code))]
+pub fn prev_index(current: usize, len: usize, repeat: Repeat) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    match repeat {
+        Repeat::One => Some(current.min(len - 1)),
+        Repeat::All => Some(if current > 0 { current - 1 } else { len - 1 }),
+        Repeat::Off => current.checked_sub(1),
+    }
+}
+
 /// What is queued, and in what order.
 #[derive(Clone, Default, PartialEq)]
 pub struct Queue {
@@ -83,11 +123,12 @@ pub struct Clock {
     pub error: Option<String>,
 }
 
-/// Whether the page of what plays is open, and whether it shows the queue.
+/// Whether the page of what plays is open, and whether it shows the queue or lyrics.
 #[derive(Clone, Copy, Default, PartialEq)]
 pub struct Expanded {
     pub open: bool,
     pub queue: bool,
+    pub lyrics: bool,
 }
 
 /// The player's element in the shell, which the commands go to.
@@ -114,7 +155,38 @@ struct Backstage {
     urls: HashMap<Uuid, String>,
     generation: u64,
     resolving: bool,
+    /// True from the start of a new queue until `setQueue` is actually dispatched. If the user
+    /// edits the queue while initial resolution is still in flight, the follow-up dispatch MUST
+    /// still emit `setQueue` rather than `replaceQueue` so playback actually starts.
+    pending_start: bool,
     reporter: Option<(Uuid, Rc<Reporter>)>,
+}
+
+impl Backstage {
+    fn begin_send(&mut self, start: bool) -> (u64, bool) {
+        self.generation += 1;
+        if start {
+            self.pending_start = true;
+        }
+        let should_start = start || self.pending_start;
+        self.resolving = should_start;
+        (self.generation, should_start)
+    }
+
+    fn finish_start(&mut self, generation: u64) -> bool {
+        if self.generation != generation {
+            return false;
+        }
+        self.pending_start = false;
+        self.resolving = false;
+        true
+    }
+
+    fn cancel(&mut self) {
+        self.generation += 1;
+        self.resolving = false;
+        self.pending_start = false;
+    }
 }
 
 thread_local! {
@@ -127,7 +199,7 @@ fn backstage<T>(f: impl FnOnce(&mut Backstage) -> T) -> T {
 
 /// Whether this platform can play a queue.
 pub fn available() -> bool {
-    cfg!(target_os = "android")
+    cfg!(any(target_os = "android", target_os = "windows", target_os = "linux", target_arch = "wasm32"))
 }
 
 /// Sets the element the commands go to (the shell's `remux.music`).
@@ -136,6 +208,12 @@ pub fn attach(host: ElementRef) {
 }
 
 fn command(name: &str, args: JsonValue) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        web::command(name, &args);
+        return;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
     if let Host(Some(host)) = global::<Host>().get_untracked() {
         host.command(name, args);
     }
@@ -224,21 +302,16 @@ async fn resolve(tracks: &[Media]) -> bool {
 /// tracks while what plays goes on. The first track is asked about before the queue starts, the
 /// others while it plays.
 fn send(tracks: Vec<Media>, index: usize, start: bool) {
-    let generation = backstage(|backstage| {
-        backstage.generation += 1;
-        backstage.resolving = start;
-        backstage.generation
-    });
+    let (generation, should_start) = backstage(|backstage| backstage.begin_send(start));
     spawn(async move {
-        if start {
+        if should_start {
             if let Some(first) = tracks.get(index) {
                 resolve(std::slice::from_ref(first)).await;
             }
-            if backstage(|backstage| backstage.generation) != generation {
+            if !backstage(|backstage| backstage.finish_start(generation)) {
                 return;
             }
             command("setQueue", json!({ "tracks": queue_json(&tracks), "index": index, "play": true }));
-            backstage(|backstage| backstage.resolving = false);
         } else {
             command("replaceQueue", json!({ "tracks": queue_json(&tracks), "index": index }));
         }
@@ -249,6 +322,11 @@ fn send(tracks: Vec<Media>, index: usize, start: bool) {
         let (tracks, at) = queue().with_untracked(|queue| (queue.tracks.clone(), queue.index.unwrap_or(index)));
         command("replaceQueue", json!({ "tracks": queue_json(&tracks), "index": at }));
     });
+}
+
+/// Plays `tracks` from the beginning.
+pub fn play_tracks(tracks: Vec<Media>) {
+    play(tracks, 0);
 }
 
 /// Plays `tracks` from the one at `start`.
@@ -414,10 +492,7 @@ fn set_order(tracks: Vec<Media>, index: usize) {
 
 /// Stops, and empties the queue.
 pub fn stop() {
-    backstage(|backstage| {
-        backstage.generation += 1;
-        backstage.resolving = false;
-    });
+    backstage(Backstage::cancel);
     command("close", json!({}));
     queue().update(|queue| {
         queue.tracks.clear();
@@ -435,7 +510,14 @@ pub fn on_state(state: &JsonValue) {
     if queue().with_untracked(|queue| queue.tracks.is_empty()) || backstage(|backstage| backstage.resolving) {
         return;
     }
+    let error = state.get("error").and_then(JsonValue::as_str).filter(|error| !error.is_empty()).map(String::from);
     if !state.get("loaded").and_then(JsonValue::as_bool).unwrap_or(false) {
+        if let Some(error) = error {
+            let next = Clock { error: Some(error), ..Clock::default() };
+            if clock().with_untracked(|clock| *clock != next) {
+                clock().set(next);
+            }
+        }
         return;
     }
     let number = |key: &str| state.get(key).and_then(JsonValue::as_f64).unwrap_or(0.0);
@@ -444,7 +526,6 @@ pub fn on_state(state: &JsonValue) {
     if queue().with_untracked(|queue| queue.index != Some(index) && index < queue.tracks.len()) {
         queue().update(|queue| queue.index = Some(index));
     }
-    let error = state.get("error").and_then(JsonValue::as_str).filter(|error| !error.is_empty()).map(String::from);
     let next = Clock {
         position_ms: number("position"),
         duration_ms: number("duration"),
@@ -497,4 +578,80 @@ fn report_progress() {
     let Some(reporter) = backstage(|backstage| backstage.reporter.as_ref().map(|(_, reporter)| reporter.clone())) else { return };
     let (position, paused) = clock().with_untracked(|clock| (clock.position_ms, !clock.playing));
     spawn(async move { reporter.report(Stage::Progress, position, paused, None, None).await });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeat_next_and_code_round_trip() {
+        assert_eq!(Repeat::Off.next(), Repeat::All);
+        assert_eq!(Repeat::All.next(), Repeat::One);
+        assert_eq!(Repeat::One.next(), Repeat::Off);
+        assert_eq!(repeat_from_code(Repeat::Off.code()), Repeat::Off);
+        assert_eq!(repeat_from_code(Repeat::All.code()), Repeat::All);
+        assert_eq!(repeat_from_code(Repeat::One.code()), Repeat::One);
+        assert_eq!(repeat_from_code(99), Repeat::Off);
+    }
+
+    #[test]
+    fn next_and_prev_index_respect_repeat_modes() {
+        assert_eq!(next_index(0, 0, Repeat::Off), None);
+        assert_eq!(next_index(0, 0, Repeat::All), None);
+        assert_eq!(next_index(0, 0, Repeat::One), None);
+
+        // Repeat::Off stops at end and does not wrap before start.
+        assert_eq!(next_index(0, 3, Repeat::Off), Some(1));
+        assert_eq!(next_index(2, 3, Repeat::Off), None);
+        assert_eq!(prev_index(2, 3, Repeat::Off), Some(1));
+        assert_eq!(prev_index(0, 3, Repeat::Off), None);
+
+        // Repeat::All wraps at both ends.
+        assert_eq!(next_index(2, 3, Repeat::All), Some(0));
+        assert_eq!(prev_index(0, 3, Repeat::All), Some(2));
+        assert_eq!(prev_index(1, 3, Repeat::All), Some(0));
+
+        // Repeat::One stays on the current track (clamped to queue bounds).
+        assert_eq!(next_index(1, 3, Repeat::One), Some(1));
+        assert_eq!(prev_index(1, 3, Repeat::One), Some(1));
+        assert_eq!(next_index(9, 3, Repeat::One), Some(2));
+    }
+
+    #[test]
+    fn queue_edit_while_pending_start_still_dispatches_set_queue() {
+        let mut bs = Backstage::default();
+
+        // Initial play starts resolution; pending_start is armed.
+        let (gen1, should_start1) = bs.begin_send(true);
+        assert!(should_start1);
+        assert!(bs.pending_start);
+        assert!(bs.resolving);
+
+        // User edits queue (e.g. add_to_queue / play_next) before gen1 finishes resolving.
+        let (gen2, should_start2) = bs.begin_send(false);
+        assert!(gen2 > gen1);
+        assert!(should_start2, "queue edit while pending_start must still dispatch setQueue");
+        assert!(bs.pending_start);
+
+        // Stale gen1 finishing must NOT clear pending_start or emit setQueue.
+        assert!(!bs.finish_start(gen1));
+        assert!(bs.pending_start);
+
+        // Current gen2 finishes and clears pending_start.
+        assert!(bs.finish_start(gen2));
+        assert!(!bs.pending_start);
+        assert!(!bs.resolving);
+
+        // Subsequent edit now emits replaceQueue (`should_start == false`).
+        let (_gen3, should_start3) = bs.begin_send(false);
+        assert!(!should_start3);
+
+        // Cancel clears pending_start cleanly.
+        let (_gen4, should_start4) = bs.begin_send(true);
+        assert!(should_start4);
+        bs.cancel();
+        assert!(!bs.pending_start);
+        assert!(!bs.resolving);
+    }
 }

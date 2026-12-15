@@ -526,30 +526,59 @@ fn failure(
         if players.is_empty() {
             return None;
         }
-        let buttons: Vec<AnyElement> = players
-            .into_iter()
-            .map(|player| {
-                let url = url.clone();
-                let title = title.clone();
-                ui::text_button(ui::Variant::Secondary, ui::Size::Regular, Phosphor::Play, player.label(), move || {
-                    match external::launch_external(player, &url, Some(&title)) {
-                        Ok(()) => launch_error.set(None),
-                        Err(err) => {
-                            log::warn!("external player {} launch failed: {err}", player.label());
-                            launch_error.set(Some(err));
-                        }
-                    }
-                })
-                .into_element()
-            })
-            .collect();
+        let has_creds = external::url_contains_credentials(&url);
+        let unlocked = signal(!has_creds);
         Some(
             view()
                 .items_center()
                 .gap_2()
                 .pt_2()
+                .max_w(px(460.0))
                 .child(text("Open in external player").text_sm().text_color(theme().muted_foreground))
-                .child(view().flex_row().flex_wrap().justify_center().gap_2().children(buttons))
+                .child(dynamic(move || {
+                    if !unlocked.get() {
+                        return view()
+                            .items_center()
+                            .gap_2()
+                            .child(ui::text_button(
+                                ui::Variant::Secondary,
+                                ui::Size::Regular,
+                                Phosphor::Play,
+                                "Unlock external player (shares session token in URL)",
+                                move || unlocked.set(true),
+                            ))
+                            .child(
+                                text("The stream URL includes your session token and may be visible to local processes or player history.")
+                                    .text_xs()
+                                    .text_center()
+                                    .text_color(theme().muted_foreground),
+                            )
+                            .into_element();
+                    }
+                    let buttons: Vec<AnyElement> = players
+                        .iter()
+                        .copied()
+                        .map(|player| {
+                            let url = url.clone();
+                            let title = title.clone();
+                            ui::text_button(ui::Variant::Secondary, ui::Size::Regular, Phosphor::Play, player.label(), move || {
+                                match external::launch_external(player, &url, Some(&title)) {
+                                    Ok(()) => launch_error.set(None),
+                                    Err(err) => {
+                                        log::warn!(
+                                            "external player {} launch failed for {}: {err}",
+                                            player.label(),
+                                            external::redact_url_credentials(&url)
+                                        );
+                                        launch_error.set(Some(err));
+                                    }
+                                }
+                            })
+                            .into_element()
+                        })
+                        .collect();
+                    view().flex_row().flex_wrap().justify_center().gap_2().children(buttons).into_element()
+                }))
                 .child(when(
                     move || launch_error.with(Option::is_some),
                     move || {

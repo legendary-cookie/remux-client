@@ -461,6 +461,18 @@ impl JellyfinServer {
         Ok(())
     }
 
+    pub async fn set_ignored(&self, ignored: bool, item: &Media) -> Result<()> {
+        self.client
+            .execute(sdks::ToggleIgnored {
+                user_id: self.user_id,
+                item_id: item.id,
+                ignored,
+            })
+            .await?;
+        crate::user_data::changed([Some(item.id), item.series_id, item.season_id]);
+        Ok(())
+    }
+
     pub async fn set_favorite(&self, favorite: bool, media: &Media) -> Result<()> {
         self.client
             .execute(sdks::ToggleFavorite {
@@ -1277,5 +1289,161 @@ impl JellyfinServer {
     /// The URL of a channel's logo, for the programmes that are on it.
     pub fn channel_logo(&self, channel: Uuid) -> String {
         sdks::item_image_url(&self.base, channel, sdks::ImageType::Primary, &ImageQuery::default()).to_string()
+    }
+
+    /// Fetches timed or plain lyrics for an audio track (`GET /Audio/{id}/Lyrics`).
+    /// Returns an empty vector when the server responds with 404 (no lyrics available).
+    pub async fn lyrics(&self, item_id: Uuid) -> Result<Vec<LyricLine>> {
+        match self.client.execute(GetLyrics { item_id }).await {
+            Ok(dto) => Ok(dto
+                .lyrics
+                .into_iter()
+                .map(|line| LyricLine {
+                    start_ms: line.start.map(|ticks| ticks as f64 / 10_000.0),
+                    text: line.text,
+                })
+                .collect()),
+            Err(sdks::ApiError::Http { status: 404, .. }) => Ok(Vec::new()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Builds an instant mix starting from a track, album, or artist (`GET /Items/{id}/InstantMix`).
+    pub async fn instant_mix(&self, item_id: Uuid, limit: i32) -> Result<Vec<Media>> {
+        let res = self
+            .client
+            .execute(GetInstantMix {
+                item_id,
+                user_id: self.user_id,
+                limit: limit.clamp(1, 200),
+            })
+            .await?;
+        Ok(res.items.into_iter().filter_map(|item| Media::try_from(item).ok()).collect())
+    }
+
+    /// Returns similar movies or series for "More like this" (`GET /Items/{id}/Similar`).
+    pub async fn similar(&self, item_id: Uuid, limit: i32) -> Result<Vec<Media>> {
+        let res = self
+            .client
+            .execute(GetSimilarItems {
+                item_id,
+                user_id: self.user_id,
+                limit: limit.clamp(1, 50),
+            })
+            .await?;
+        Ok(res.items.into_iter().filter_map(|item| Media::try_from(item).ok()).collect())
+    }
+}
+
+/// One line of track lyrics (synced when `start_ms` is present, plain otherwise).
+#[derive(Clone, Debug, PartialEq)]
+pub struct LyricLine {
+    pub start_ms: Option<f64>,
+    pub text: String,
+}
+
+/// Returns the index of the active timed lyric line at `position_ms`, or `None` when lyrics are
+/// unsynced or playback has not yet reached the first timed line.
+pub fn active_lyric_index(lines: &[LyricLine], position_ms: f64) -> Option<usize> {
+    if !position_ms.is_finite() {
+        return None;
+    }
+    let mut best: Option<(usize, f64)> = None;
+    for (idx, line) in lines.iter().enumerate() {
+        if let Some(start) = line.start_ms
+            && start.is_finite()
+            && start <= position_ms
+            && best.is_none_or(|(_, best_start)| start >= best_start)
+        {
+            best = Some((idx, start));
+        }
+    }
+    best.map(|(idx, _)| idx)
+}
+
+/// `GET /Audio/{id}/Lyrics`: synced or plain track lyrics.
+#[derive(Clone)]
+struct GetLyrics {
+    item_id: Uuid,
+}
+
+impl Endpoint for GetLyrics {
+    type Output = sdks::LyricDto;
+
+    fn path(&self) -> String {
+        format!("/Audio/{}/Lyrics", self.item_id.simple())
+    }
+}
+
+/// `GET /Items/{id}/InstantMix`: music radio queue seeded from a track, album, or artist.
+#[derive(Clone)]
+struct GetInstantMix {
+    item_id: Uuid,
+    user_id: Uuid,
+    limit: i32,
+}
+
+impl Endpoint for GetInstantMix {
+    type Output = sdks::QueryResult<sdks::BaseItemDto>;
+
+    fn path(&self) -> String {
+        format!("/Items/{}/InstantMix", self.item_id.simple())
+    }
+
+    fn query_params(&self) -> impl serde::Serialize + '_ {
+        [
+            ("userId", self.user_id.simple().to_string()),
+            ("limit", self.limit.to_string()),
+        ]
+    }
+}
+
+/// `GET /Items/{id}/Similar`: similar items for "More like this" (works on Remux and Jellyfin).
+#[derive(Clone)]
+struct GetSimilarItems {
+    item_id: Uuid,
+    user_id: Uuid,
+    limit: i32,
+}
+
+impl Endpoint for GetSimilarItems {
+    type Output = sdks::QueryResult<sdks::BaseItemDto>;
+
+    fn path(&self) -> String {
+        format!("/Items/{}/Similar", self.item_id.simple())
+    }
+
+    fn query_params(&self) -> impl serde::Serialize + '_ {
+        [
+            ("userId", self.user_id.simple().to_string()),
+            ("limit", self.limit.to_string()),
+        ]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn active_lyric_index_tracks_timed_lines_and_handles_unsynced() {
+        let synced = vec![
+            LyricLine { start_ms: Some(1_000.0), text: "First".to_owned() },
+            LyricLine { start_ms: Some(5_000.0), text: "Second".to_owned() },
+            LyricLine { start_ms: Some(10_500.0), text: "Third".to_owned() },
+        ];
+        assert_eq!(active_lyric_index(&synced, 500.0), None);
+        assert_eq!(active_lyric_index(&synced, 1_000.0), Some(0));
+        assert_eq!(active_lyric_index(&synced, 4_999.0), Some(0));
+        assert_eq!(active_lyric_index(&synced, 5_000.0), Some(1));
+        assert_eq!(active_lyric_index(&synced, 20_000.0), Some(2));
+        assert_eq!(active_lyric_index(&synced, f64::NAN), None);
+
+        let plain = vec![
+            LyricLine { start_ms: None, text: "Line one".to_owned() },
+            LyricLine { start_ms: None, text: "Line two".to_owned() },
+        ];
+        assert_eq!(active_lyric_index(&plain, 5_000.0), None);
+        assert_eq!(active_lyric_index(&[], 5_000.0), None);
     }
 }

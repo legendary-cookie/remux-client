@@ -11,7 +11,7 @@ use uuid::Uuid;
 use crate::media::{Catalog, CatalogId, Media, MediaType};
 
 mod jellyfin;
-pub use jellyfin::{JellyfinServer, QuickConnectRequest};
+pub use jellyfin::{JellyfinServer, LyricLine, QuickConnectRequest, active_lyric_index};
 
 /// What to fetch from the server. Doubles as the cache key.
 #[derive(Builder, Debug, Hash, Clone, PartialEq, Eq)]

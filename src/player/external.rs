@@ -1,8 +1,8 @@
 //! External player handoff helpers for desktop, mobile, TV, and web platforms.
 //!
 //! Validates stream URLs strictly (`http://` / `https://` only, no control chars or shell
-//! metacharacters) and launches either via direct argument-vector process spawn (never a shell)
-//! or percent-encoded deep-link URL schemes.
+//! metacharacters), detects and redacts embedded session credentials, and launches either via
+//! direct argument-vector process spawn (never a shell) or percent-encoded deep-link URL schemes.
 
 use crate::player::selector::PlatformTarget;
 
@@ -13,7 +13,6 @@ pub enum ExternalPlayer {
     Mpv,
     Infuse,
     Iina,
-    JustPlayer,
 }
 
 impl ExternalPlayer {
@@ -23,7 +22,6 @@ impl ExternalPlayer {
             Self::Mpv => "mpv",
             Self::Infuse => "Infuse",
             Self::Iina => "IINA",
-            Self::JustPlayer => "Just Player",
         }
     }
 
@@ -34,7 +32,8 @@ impl ExternalPlayer {
             PlatformTarget::Linux => vec![Self::Mpv, Self::Vlc],
             PlatformTarget::Macos => vec![Self::Iina, Self::Infuse, Self::Vlc, Self::Mpv],
             PlatformTarget::Ios => vec![Self::Infuse, Self::Vlc],
-            PlatformTarget::AndroidPhone | PlatformTarget::AndroidTv => vec![Self::JustPlayer, Self::Vlc],
+            // Android uses `open_url` (`Uri.parse`), which supports `vlc://` without raw `intent:` URIs.
+            PlatformTarget::AndroidPhone | PlatformTarget::AndroidTv => vec![Self::Vlc],
             PlatformTarget::Web => vec![Self::Vlc, Self::Iina, Self::Infuse],
         }
     }
@@ -93,6 +92,64 @@ pub fn validate_stream_url(stream_url: &str) -> Option<url::Url> {
     Some(parsed)
 }
 
+fn is_credential_query_key(key: &str) -> bool {
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "api_key"
+            | "apikey"
+            | "token"
+            | "access_token"
+            | "x-emby-token"
+            | "x-mediabrowser-token"
+            | "auth"
+            | "authorization"
+    )
+}
+
+/// Returns true if `url` embeds session credentials in its query string (`api_key`, `token`,
+/// `X-Emby-Token`, `X-MediaBrowser-Token`, etc.) or authority userinfo (`user:pass@host`).
+pub fn url_contains_credentials(url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(url.trim()) else {
+        return false;
+    };
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return true;
+    }
+    parsed
+        .query_pairs()
+        .any(|(key, value)| is_credential_query_key(&key) && !value.is_empty())
+}
+
+/// Returns a log-safe copy of `url` with userinfo and sensitive query parameter values redacted.
+#[allow(dead_code)]
+pub fn redact_url_credentials(url: &str) -> String {
+    let Ok(mut parsed) = url::Url::parse(url.trim()) else {
+        return url.split('?').next().unwrap_or_default().to_owned();
+    };
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        let _ = parsed.set_username("");
+        let _ = parsed.set_password(None);
+    }
+    let pairs: Vec<(String, String)> = parsed
+        .query_pairs()
+        .map(|(k, v)| {
+            if is_credential_query_key(&k) {
+                (k.into_owned(), "REDACTED".to_owned())
+            } else {
+                (k.into_owned(), v.into_owned())
+            }
+        })
+        .collect();
+    if !pairs.is_empty() {
+        let mut ser = parsed.query_pairs_mut();
+        ser.clear();
+        for (k, v) in pairs {
+            ser.append_pair(&k, &v);
+        }
+    }
+    parsed.to_string()
+}
+
 fn sanitize_title(title: Option<&str>) -> Option<String> {
     let clean: String = title?
         .chars()
@@ -123,27 +180,13 @@ fn percent_encode(input: &str) -> String {
 ///
 /// Returns `None` if `stream_url` fails validation or if `player` launches via a direct desktop
 /// executable (`ExternalPlayer::Mpv`) rather than a URI scheme.
-pub fn build_handoff_url(player: ExternalPlayer, stream_url: &str, title: Option<&str>) -> Option<String> {
+pub fn build_handoff_url(player: ExternalPlayer, stream_url: &str, _title: Option<&str>) -> Option<String> {
     let parsed = validate_stream_url(stream_url)?;
     let clean = parsed.as_str();
-    let title = sanitize_title(title);
     match player {
-        // VLC supports `vlc://<url>` on desktop/mobile (Android package `org.videolan.vlc` also registers it).
         ExternalPlayer::Vlc => Some(format!("vlc://{clean}")),
         ExternalPlayer::Infuse => Some(format!("infuse://x-callback-url/play?url={}", percent_encode(clean))),
         ExternalPlayer::Iina => Some(format!("iina://weblink?url={}", percent_encode(clean))),
-        ExternalPlayer::JustPlayer => {
-            let mut no_fragment = parsed;
-            no_fragment.set_fragment(None);
-            let target = no_fragment.as_str();
-            let mut intent = format!("intent:{target}#Intent;package=com.brouken.player;type=video/*");
-            if let Some(title) = title {
-                intent.push_str(";S.title=");
-                intent.push_str(&percent_encode(&title));
-            }
-            intent.push_str(";end");
-            Some(intent)
-        }
         ExternalPlayer::Mpv => None,
     }
 }
@@ -154,7 +197,8 @@ pub fn build_handoff_url(player: ExternalPlayer, stream_url: &str, title: Option
 /// using an explicit argument vector (never invoking a shell). URL-scheme players open via NSH's
 /// `open_url`.
 pub fn launch_external(player: ExternalPlayer, stream_url: &str, title: Option<&str>) -> Result<(), String> {
-    let parsed = validate_stream_url(stream_url).ok_or_else(|| "Only valid http/https stream URLs can be handed off".to_owned())?;
+    let parsed = validate_stream_url(stream_url)
+        .ok_or_else(|| "Only valid http/https stream URLs can be handed off".to_owned())?;
     let clean_url = parsed.as_str();
     let clean_title = sanitize_title(title);
 
@@ -183,7 +227,7 @@ pub fn launch_external(player: ExternalPlayer, stream_url: &str, title: Option<&
             }
             // Fall through to `vlc://` URL handler if the executable was not on PATH / default dir.
         }
-        ExternalPlayer::Infuse | ExternalPlayer::Iina | ExternalPlayer::JustPlayer => {}
+        ExternalPlayer::Infuse | ExternalPlayer::Iina => {}
     }
 
     let handoff = build_handoff_url(player, clean_url, clean_title.as_deref())
@@ -277,12 +321,28 @@ mod tests {
             build_handoff_url(ExternalPlayer::Iina, url, None).as_deref(),
             Some("iina://weblink?url=https%3A%2F%2Fhost.example%2FVideos%2F1%2Fstream%3Fstatic%3Dtrue%26api_key%3Dk1")
         );
-        assert_eq!(
-            build_handoff_url(ExternalPlayer::JustPlayer, url, Some("My Show: Ep 1")).as_deref(),
-            Some("intent:https://host.example/Videos/1/stream?static=true&api_key=k1#Intent;package=com.brouken.player;type=video/*;S.title=My%20Show%3A%20Ep%201;end")
-        );
         assert_eq!(build_handoff_url(ExternalPlayer::Mpv, url, None), None);
         assert_eq!(build_handoff_url(ExternalPlayer::Infuse, "file:///tmp/x.mkv", None), None);
+    }
+
+    #[test]
+    fn detects_and_redacts_url_credentials() {
+        assert!(url_contains_credentials("https://host/Videos/1/stream?static=true&api_key=secret123"));
+        assert!(url_contains_credentials("https://host/Videos/1/stream?X-Emby-Token=tok"));
+        assert!(url_contains_credentials("https://host/Videos/1/stream?X-MediaBrowser-Token=tok"));
+        assert!(url_contains_credentials("https://host/Videos/1/stream?token=abc"));
+        assert!(url_contains_credentials("https://user:pass@host/Videos/1/stream"));
+        assert!(!url_contains_credentials("https://host/Videos/1/stream?static=true"));
+        assert!(!url_contains_credentials("not a url"));
+
+        let redacted = redact_url_credentials("https://alice:pw@host/Videos/1/stream?static=true&api_key=secret123&X-Emby-Token=xyz");
+        assert!(!redacted.contains("secret123"));
+        assert!(!redacted.contains("xyz"));
+        assert!(!redacted.contains("alice"));
+        assert!(!redacted.contains("pw"));
+        assert!(redacted.contains("static=true"));
+        assert!(redacted.contains("api_key=REDACTED"));
+        assert!(redacted.contains("X-Emby-Token=REDACTED"));
     }
 
     #[test]
@@ -301,7 +361,7 @@ mod tests {
         );
         assert_eq!(
             ExternalPlayer::available_for_platform(PlatformTarget::AndroidTv),
-            vec![ExternalPlayer::JustPlayer, ExternalPlayer::Vlc]
+            vec![ExternalPlayer::Vlc]
         );
         assert_eq!(
             ExternalPlayer::available_for_platform(PlatformTarget::Linux),

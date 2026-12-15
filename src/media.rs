@@ -445,6 +445,8 @@ pub struct Media {
     pub local_trailers: i64,
     /// On the viewer's watchlist; only a Remux server says.
     pub watchlist: bool,
+    /// Hidden from recommendations by the viewer; only a Remux server says.
+    pub ignored: bool,
     /// For a track: who plays it, and the artist's page.
     pub artist: Option<String>,
     pub artist_id: Option<Uuid>,
@@ -500,6 +502,10 @@ impl Media {
 
     pub fn is_watchlist(&self) -> bool {
         self.watchlist
+    }
+
+    pub fn is_ignored(&self) -> bool {
+        self.ignored
     }
 
     pub fn formatted_runtime(&self) -> String {
@@ -622,6 +628,7 @@ impl TryFrom<sdks::BaseItemDto> for Media {
             studios: item.studios.into_iter().map(|studio| studio.name).collect(),
             production_locations: item.production_locations.unwrap_or_default(),
             watchlist: item.remux.as_ref().and_then(|remux| remux.watchlist).unwrap_or(false),
+            ignored: item.remux.as_ref().and_then(|remux| remux.ignored).unwrap_or(false),
             artist: item.artists.first().cloned(),
             artist_id: item.artist_items.first().map(|artist| artist.id),
             album: item.album.clone().filter(|album| !album.is_empty()),

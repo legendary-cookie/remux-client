@@ -80,11 +80,14 @@ fn choices(media: Media, open: Signal<bool>, picking: Signal<bool>, first: Eleme
     let watched = signal(media.is_watched());
     let favorite = signal(media.is_favorite());
     let watchlist = signal(media.is_watchlist());
+    let ignored = signal(media.is_ignored());
+    let mix_status = signal(None::<String>);
     let remux = resource(|| Some(()), |(), _| async { Ok::<_, String>(server().is_remux().await) });
 
     let toggle_watched = toggle(watched, &media, |server, on, media| Box::pin(async move { server.set_watched(on, &media).await }));
     let toggle_favorite = toggle(favorite, &media, |server, on, media| Box::pin(async move { server.set_favorite(on, &media).await }));
     let toggle_watchlist = toggle(watchlist, &media, |server, on, media| Box::pin(async move { server.set_watchlist(on, &media).await }));
+    let toggle_ignored = toggle(ignored, &media, |server, on, media| Box::pin(async move { server.set_ignored(on, &media).await }));
 
     let mut rows = Vec::new();
     // Play (or Resume) a film or an episode, through the choice of its version.
@@ -115,6 +118,29 @@ fn choices(media: Media, open: Signal<bool>, picking: Signal<bool>, first: Eleme
             toggle_favorite,
         ),
     ]);
+    if matches!(media.media_type, MediaType::Audio | MediaType::Album | MediaType::MusicArtist) && crate::music::available() {
+        let mix_id = media.id;
+        rows.insert(0, ui::menu_row(Some(Phosphor::Shuffle), "Instant mix", false, move || {
+            mix_status.set(Some("Starting instant mix…".to_owned()));
+            spawn(async move {
+                match server().instant_mix(mix_id, 50).await {
+                    Ok(tracks) if !tracks.is_empty() => {
+                        mix_status.set(None);
+                        open.set(false);
+                        crate::music::play_tracks(tracks);
+                    }
+                    Ok(_) => {
+                        log::info!("instant mix returned no tracks for {mix_id}");
+                        mix_status.set(Some("No similar tracks found for an instant mix.".to_owned()));
+                    }
+                    Err(error) => {
+                        log::warn!("instant mix failed for {mix_id}: {error}");
+                        mix_status.set(Some(format!("Could not start instant mix: {error}")));
+                    }
+                }
+            });
+        }));
+    }
     if media.media_type == MediaType::Audio && crate::music::available() {
         let (next, last) = (media.clone(), media.clone());
         rows.insert(0, ui::menu_row(Some(Phosphor::Queue), "Add to queue", false, move || {
@@ -142,18 +168,31 @@ fn choices(media: Media, open: Signal<bool>, picking: Signal<bool>, first: Eleme
     view()
         .gap_4()
         .child(ui::menu_group(rows))
+        .child(when(
+            move || mix_status.with(Option::is_some),
+            move || ui::menu_note(move || SharedString::from(mix_status.get().unwrap_or_default())),
+        ))
         .child(download_rows)
-        // Only a Remux server has a watchlist.
+        // Only a Remux server has a watchlist and recommendation ignore list.
         .child(when(
             move || remux.get().unwrap_or(false),
             move || {
                 let toggle_watchlist = toggle_watchlist.clone();
-                ui::menu_group(vec![ui::menu_row(
-                    Some(Phosphor::BookmarkSimple),
-                    move || SharedString::from(if watchlist.get() { "Remove from watchlist" } else { "Add to watchlist" }),
-                    false,
-                    toggle_watchlist,
-                )])
+                let toggle_ignored = toggle_ignored.clone();
+                ui::menu_group(vec![
+                    ui::menu_row(
+                        Some(Phosphor::BookmarkSimple),
+                        move || SharedString::from(if watchlist.get() { "Remove from watchlist" } else { "Add to watchlist" }),
+                        false,
+                        toggle_watchlist,
+                    ),
+                    ui::menu_row(
+                        Some(Phosphor::EyeSlash),
+                        move || SharedString::from(if ignored.get() { "Show in recommendations" } else { "Hide from recommendations" }),
+                        false,
+                        toggle_ignored,
+                    ),
+                ])
             },
         ))
 }

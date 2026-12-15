@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use crate::components::{cast_row, hero_item, media_info, story_teaser, trailers_row, HeroKind};
 use crate::hooks::server;
-use crate::media::{self, Media, MediaType};
+use crate::media::{self, CardVariant, Media, MediaType};
 use crate::nav;
 use crate::tv_focus;
 use crate::ui::{self, tokens::{is_tv, is_wide, motion, scrim}};
@@ -93,10 +93,81 @@ fn content(item: Media, full: bool) -> impl IntoElement {
         .child((!is_wide()).then(|| story_teaser(&item)).flatten())
         // What to watch first (a show's episodes, the trailers, the cast); what it is about at
         // the bottom, as the hero's More info has it. The remote's rows: the seasons (0), their
-        // episodes (1), the trailers (2), the cast (3), about it (4).
+        // episodes (1), the trailers (2), the cast (3), about it (4), more like this (5).
         .child(series.then(|| seasons::seasons(item.clone(), 0)))
         .child(full.then(|| trailers_row(&item, 2)).flatten())
         .child(full.then(|| cast_row(&item, 3)).flatten())
         .child(media_info(&item, 4))
+        .child((full && matches!(item.media_type, MediaType::Movie | MediaType::Series)).then(|| similar_row(item.id, 5)))
         .child((item.media_type == MediaType::Episode).then(|| view()))
+}
+
+/// Similar movies or series ("More like this") from `GET /Items/{id}/Similar`.
+/// Hidden when empty; supports TV remote focus at row `place`.
+fn similar_row(id: Uuid, place: usize) -> impl IntoElement {
+    let similar = resource(move || Some(id), move |id, _| async move {
+        server().similar(id, 18).await.map_err(|error| error.to_string())
+    });
+    let focus = tv_focus::Scope::current();
+    dynamic(move || {
+        let items = similar.get().unwrap_or_default();
+        if items.is_empty() {
+            return view().into_element();
+        }
+        untracked(move || similar_cards(items, place, focus).into_element())
+    })
+}
+
+fn similar_cards(items: Vec<Media>, place: usize, focus: tv_focus::Scope) -> View {
+    let count = items.len();
+    let (width, height) = ui::card_size(CardVariant::Poster);
+    let gap = ui::card_gap();
+    let top_room = if is_tv() { 12.0 } else { 6.0 };
+    let row_space = if is_tv() { 32.0 } else { 24.0 };
+    let row = element_ref();
+    let arrows = ui::RowArrows::new(row);
+    let focused = signal(0usize);
+    let glide = crate::glide::Glide::new(row, true);
+    let cards = items.into_iter().enumerate().map(move |(at, item)| {
+        let me = element_ref();
+        if at == 0 {
+            focus.set_row(place, me);
+        }
+        let media = stored(item);
+        ui::media_card(me, move || Some(media.with(|m| m.clone())), CardVariant::Poster, nav::open_media)
+            .on_focus(move || {
+                if focused.with_untracked(|focused| *focused != at) {
+                    focused.set(at);
+                }
+                if is_tv() {
+                    glide.show_neighbours(at, count, width, gap, 24.0);
+                } else if crate::ui::tokens::keys_now() {
+                    me.reveal(RevealOptions::default().horizontal(ScrollAlignment::Nearest).vertical(ScrollAlignment::Nearest));
+                }
+            })
+    });
+    let scroll = scroll()
+        .element_ref(&row)
+        .horizontal()
+        .scrollbar(false)
+        .on_scroll(move |event: &ScrollEvent| {
+            arrows.scrolled(event);
+            glide.scrolled(event);
+        })
+        .h(px(height + top_room + 16.0))
+        .child(view().flex_row().gap(px(gap)).px_6().pt(px(top_room)).pb(px(16.0)).children(cards));
+    view()
+        .pt(px(row_space))
+        .gap_3()
+        .test_id("similar")
+        .child(text("More like this").px_6().text_xl().font_weight(FontWeight::SEMIBOLD).text_color(theme().foreground))
+        .child(arrows.around(
+            scroll,
+            move || count as f32 * (width + gap) - gap + 48.0,
+            (top_room, height),
+            width + gap,
+            |_| {},
+        ))
+        .capture_keys(tv_focus::row_capture(move || focused.get() + 1 >= count))
+        .on_key_down(tv_focus::row_keys(focus, place))
 }

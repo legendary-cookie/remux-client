@@ -4,8 +4,9 @@ name: Build Desktop
 # workflows use this one and take the `desktop-<os>` artifacts. On a Mac the video player is mpv
 # (the `RemuxMpv` framework, built here and put into the app); on Linux it is mpv too, a libmpv built
 # here (scripts/build-linux-mpv.sh) that goes in the app's `lib/`, loaded as the player starts; on
-# Windows the app plays nothing yet (PLAN.md). What goes on a release: a .dmg (macOS), an installer
-# .exe (Windows), and a .tar.gz, .deb, AppImage and Flatpak (Linux).
+# Windows it is mpv too, a pinned baseline x86_64 `libmpv-2.dll` bundled beside `Remux.exe`. What
+# goes on a release: a .dmg (macOS), an installer .exe (Windows), and a .tar.gz, .deb, AppImage
+# and Flatpak (Linux).
 on:
   workflow_call:
     inputs:
@@ -128,6 +129,48 @@ jobs:
           done
           exit $missing
 
+      # The Windows player's `libmpv-2.dll` (`src/player/mpv_win.rs` and `src/music/desktop.rs`
+      # load it strictly from app-owned absolute paths beside `Remux.exe`). Pinned to a verified
+      # baseline x86_64 `shinchiro/mpv-winbuild-cmake` release with SHA-256 verification on both
+      # the upstream archive and the cached/bundled DLL.
+      - name: Cache libmpv (Windows)
+        if: matrix.os == 'windows'
+        id: libmpv-win
+        uses: actions/cache@v4
+        with:
+          path: windows/build/mpv
+          key: remux-libmpv-windows-20261210-9f7cb0c52e4e
+
+      - name: Download and verify libmpv (Windows)
+        if: matrix.os == 'windows' && steps.libmpv-win.outputs.cache-hit != 'true'
+        shell: bash
+        env:
+          MPV_WIN_TAG: "20261210"
+          MPV_WIN_ASSET: "mpv-dev-x86_64-20261210-git-afd386480c.7z"
+          MPV_WIN_SHA256: "9f7cb0c52e4e1297aa5ab2e33fe59273b81646a8d93b9361042d8d4c875d3af5"
+        run: |
+          set -euo pipefail
+          mkdir -p windows/build/mpv
+          archive="windows/build/${MPV_WIN_ASSET}"
+          curl -fsSL --retry 3 --retry-delay 5 \
+            -o "$archive" \
+            "https://github.com/shinchiro/mpv-winbuild-cmake/releases/download/${MPV_WIN_TAG}/${MPV_WIN_ASSET}"
+          printf '%s  %s\n' "$MPV_WIN_SHA256" "$archive" | sha256sum -c -
+          7z e -y -owindows/build/mpv "$archive" libmpv-2.dll
+          rm -f "$archive"
+          test -s windows/build/mpv/libmpv-2.dll
+          (cd windows/build/mpv && sha256sum libmpv-2.dll > libmpv-2.dll.sha256)
+          ls -lh windows/build/mpv/libmpv-2.dll
+
+      - name: Verify cached libmpv (Windows)
+        if: matrix.os == 'windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s windows/build/mpv/libmpv-2.dll
+          test -s windows/build/mpv/libmpv-2.dll.sha256
+          (cd windows/build/mpv && sha256sum -c libmpv-2.dll.sha256)
+
       - name: Build the app
         shell: bash
         run: nsh package --target ${{ matrix.os }} -o out
@@ -185,6 +228,19 @@ jobs:
           ln -s /Applications dmg/Applications
           hdiutil create -volname Remux -srcfolder dmg -fs HFS+ -format UDZO -ov dist/remux-macos.dmg
           hdiutil verify dist/remux-macos.dmg
+
+      - name: Put libmpv into the app (Windows)
+        if: matrix.os == 'windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          app=$(find out -mindepth 1 -maxdepth 1 -type d | head -1)
+          test -f "$app/Remux.exe"
+          (cd windows/build/mpv && sha256sum -c libmpv-2.dll.sha256)
+          cp windows/build/mpv/libmpv-2.dll "$app/libmpv-2.dll"
+          expected=$(awk '{ print $1 }' windows/build/mpv/libmpv-2.dll.sha256)
+          printf '%s  %s\n' "$expected" "$app/libmpv-2.dll" | sha256sum -c -
+          ls -lh "$app/Remux.exe" "$app/libmpv-2.dll"
 
       # The Windows app as an installer (windows/installer.iss).
       - name: Make the installer (Windows)

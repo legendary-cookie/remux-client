@@ -7,9 +7,11 @@ use nsh_core::prelude::*;
 use nsh_icon::labeled_icon;
 use nsh_icon_phosphor::Phosphor;
 
+use crate::hooks::server;
 use crate::media::Media;
 use crate::music::{self, Repeat};
 use crate::nav::{self, Route};
+use crate::server::{LyricLine, active_lyric_index};
 use crate::ui::{self, tokens::{group, is_tv, motion, track}};
 
 /// "3:45".
@@ -27,11 +29,14 @@ pub fn music_host() -> impl IntoElement {
         let id = current_id.get();
         untracked(move || music::on_track(id));
     });
-    // Back closes the queue first, then the page.
+    // Back closes the queue or lyrics first, then the page.
     crate::back::on_back(|| {
         let open = music::expanded().get_untracked();
-        if open.queue {
-            music::expanded().update(|expanded| expanded.queue = false);
+        if open.queue || open.lyrics {
+            music::expanded().update(|expanded| {
+                expanded.queue = false;
+                expanded.lyrics = false;
+            });
             true
         } else if open.open {
             music::expanded().set(Default::default());
@@ -51,9 +56,13 @@ pub fn music_host() -> impl IntoElement {
         .child(when(move || current.get().is_some() && music::expanded().get().open, now_playing))
 }
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_os = "windows", target_os = "linux"))]
 fn native_player(host: ElementRef) -> AnyElement {
-    native(music::android::NAME)
+    #[cfg(target_os = "android")]
+    let name = music::android::NAME;
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    let name = music::desktop::NAME;
+    native(name)
         .element_ref(&host)
         .absolute()
         .size(px(1.0))
@@ -65,7 +74,7 @@ fn native_player(host: ElementRef) -> AnyElement {
         .into_element()
 }
 
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "windows", target_os = "linux")))]
 fn native_player(_host: ElementRef) -> AnyElement {
     view().into_element()
 }
@@ -113,7 +122,7 @@ fn mini_bar() -> impl IntoElement {
                         .rounded_xl()
                         .accessibility_label("Open the player")
                         .focus_visible(|s| s.bg(theme().accent))
-                        .on_press(|| music::expanded().set(music::Expanded { open: true, queue: false }))
+                        .on_press(|| music::expanded().set(music::Expanded { open: true, queue: false, lyrics: false }))
                         .child(cover_image(current, 48.0, 8.0))
                         .child(
                             view()
@@ -173,6 +182,8 @@ fn now_playing() -> impl IntoElement {
     let shuffle = computed(|| music::queue().with(|queue| queue.shuffle));
     let repeat = computed(|| music::queue().with(|queue| queue.repeat));
     let queue_open = computed(|| music::expanded().get().queue);
+    let lyrics_open = computed(|| music::expanded().get().lyrics);
+    let current_id = computed(move || current.get().map(|track| track.id));
     // Where the finger has the slider, while it does.
     let scrub = signal(None::<f64>);
     let shown = move || scrub.get().unwrap_or_else(|| position.get());
@@ -208,40 +219,89 @@ fn now_playing() -> impl IntoElement {
                         .items_center()
                         .justify_between()
                         .child(control(Phosphor::CaretDown, "Close the player", 26.0, close))
-                        .child(text(move || if queue_open.get() { "Queue" } else { "Now playing" }).text_sm().font_weight(FontWeight::MEDIUM).text_color(theme().muted_foreground))
-                        .child(control(Phosphor::Queue, "Queue", 24.0, || music::expanded().update(|expanded| expanded.queue = !expanded.queue))),
+                        .child(
+                            text(move || {
+                                if queue_open.get() {
+                                    "Queue"
+                                } else if lyrics_open.get() {
+                                    "Lyrics"
+                                } else {
+                                    "Now playing"
+                                }
+                            })
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme().muted_foreground),
+                        )
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    control(Phosphor::Quotes, "Lyrics", 22.0, || {
+                                        music::expanded().update(|expanded| {
+                                            expanded.lyrics = !expanded.lyrics;
+                                            if expanded.lyrics {
+                                                expanded.queue = false;
+                                            }
+                                        });
+                                    })
+                                    .style_when(move || !lyrics_open.get(), |s| s.opacity(0.6)),
+                                )
+                                .child(
+                                    control(Phosphor::Queue, "Queue", 24.0, || {
+                                        music::expanded().update(|expanded| {
+                                            expanded.queue = !expanded.queue;
+                                            if expanded.queue {
+                                                expanded.lyrics = false;
+                                            }
+                                        });
+                                    })
+                                    .style_when(move || !queue_open.get(), |s| s.opacity(0.6)),
+                                ),
+                        ),
                 )
                 .child(
-                    when(move || queue_open.get(), queue_panel).otherwise(move || {
-                        view()
-                            .flex_1()
-                            .justify_center()
-                            .gap_6()
-                            .child(view().self_center().child(cover_image(current, size, 16.0)))
-                            .child(
+                    dynamic(move || {
+                        if queue_open.get() {
+                            untracked(|| queue_panel().into_element())
+                        } else if lyrics_open.get() {
+                            untracked(move || lyrics_panel(current_id, position).into_element())
+                        } else {
+                            untracked(move || {
                                 view()
-                                    .gap_1()
-                                    .child(text(move || current.get().map(|track| track.title).unwrap_or_default()).text_2xl().font_weight(FontWeight::BOLD).number_of_lines(1).text_color(theme().foreground))
-                                    .child(dynamic(move || {
-                                        let track = current.get();
-                                        let artist = track.as_ref().and_then(|track| track.artist.clone().zip(track.artist_id));
-                                        let album = track.as_ref().and_then(|track| track.album.clone().zip(track.album_id));
+                                    .flex_1()
+                                    .justify_center()
+                                    .gap_6()
+                                    .child(view().self_center().child(cover_image(current, size, 16.0)))
+                                    .child(
                                         view()
                                             .gap_1()
-                                            .child(artist.map(|(name, id)| link_text(name.clone(), false, move || {
-                                                close();
-                                                nav::push(Route::Artist { id, name: name.clone() });
-                                            })))
-                                            .child(album.map(|(name, id)| link_text(name.clone(), true, move || {
-                                                close();
-                                                nav::push(Route::Album { id, name: name.clone() });
-                                            })))
-                                            .into_element()
-                                    }))
-                                    .child(dynamic(move || {
-                                        error.get().map(|error| text(error).text_sm().pt_1().text_color(theme().destructive).into_element()).unwrap_or_else(|| view().into_element())
-                                    })),
-                            )
+                                            .child(text(move || current.get().map(|track| track.title).unwrap_or_default()).text_2xl().font_weight(FontWeight::BOLD).number_of_lines(1).text_color(theme().foreground))
+                                            .child(dynamic(move || {
+                                                let track = current.get();
+                                                let artist = track.as_ref().and_then(|track| track.artist.clone().zip(track.artist_id));
+                                                let album = track.as_ref().and_then(|track| track.album.clone().zip(track.album_id));
+                                                view()
+                                                    .gap_1()
+                                                    .child(artist.map(|(name, id)| link_text(name.clone(), false, move || {
+                                                        close();
+                                                        nav::push(Route::Artist { id, name: name.clone() });
+                                                    })))
+                                                    .child(album.map(|(name, id)| link_text(name.clone(), true, move || {
+                                                        close();
+                                                        nav::push(Route::Album { id, name: name.clone() });
+                                                    })))
+                                                    .into_element()
+                                            }))
+                                            .child(dynamic(move || {
+                                                error.get().map(|error| text(error).text_sm().pt_1().text_color(theme().destructive).into_element()).unwrap_or_else(|| view().into_element())
+                                            })),
+                                    )
+                                    .into_element()
+                            })
+                        }
                     })
                 )
                 .child(
@@ -324,6 +384,98 @@ fn link_text(name: String, small: bool, on_press: impl Fn() + 'static) -> impl I
                 .number_of_lines(1)
                 .text_color(theme().muted_foreground),
         )
+}
+
+/// Synced or plain lyrics for the currently playing track.
+/// Keyed strictly by track ID so stale lyrics from a previous track are never displayed or clickable.
+fn lyrics_panel(current_id: Memo<Option<uuid::Uuid>>, position: Memo<f64>) -> impl IntoElement {
+    let fetched = resource(
+        move || current_id.get(),
+        move |id, _| async move {
+            server()
+                .lyrics(id)
+                .await
+                .map(|lines| (id, lines))
+                .map_err(|error| error.to_string())
+        },
+    );
+    view()
+        .flex_1()
+        .child(dynamic(move || {
+            let expected_id = current_id.get();
+            if fetched.error().is_some() {
+                return view()
+                    .flex_1()
+                    .items_center()
+                    .justify_center()
+                    .child(text("No lyrics available").text_base().text_color(theme().muted_foreground))
+                    .into_element();
+            }
+            let matched = fetched
+                .get()
+                .filter(|(loaded_id, _)| Some(*loaded_id) == expected_id);
+            let Some((_, lines)): Option<(uuid::Uuid, Vec<LyricLine>)> = matched else {
+                if fetched.loading() && expected_id.is_some() {
+                    return view().flex_1().items_center().justify_center().child(ui::spinner()).into_element();
+                }
+                return view()
+                    .flex_1()
+                    .items_center()
+                    .justify_center()
+                    .child(text("No lyrics available").text_base().text_color(theme().muted_foreground))
+                    .into_element();
+            };
+            if lines.is_empty() {
+                return view()
+                    .flex_1()
+                    .items_center()
+                    .justify_center()
+                    .child(text("No lyrics available").text_base().text_color(theme().muted_foreground))
+                    .into_element();
+            }
+            let timed = lines.iter().any(|line| line.start_ms.is_some());
+            let lines_for_active = std::rc::Rc::new(lines.clone());
+            let active = computed(move || {
+                if !timed {
+                    return None;
+                }
+                active_lyric_index(&lines_for_active, position.get())
+            });
+            scroll()
+                .flex_1()
+                .child(
+                    view()
+                        .gap_3()
+                        .py_4()
+                        .children(lines.into_iter().enumerate().map(move |(idx, line)| {
+                            let is_active = move || active.get() == Some(idx);
+                            let label = if line.text.trim().is_empty() { "♪".to_owned() } else { line.text };
+                            if let Some(start_ms) = line.start_ms {
+                                button()
+                                    .self_start()
+                                    .rounded_md()
+                                    .px_1()
+                                    .py_1()
+                                    .accessibility_label(label.clone())
+                                    .focus_visible(|s| s.bg(theme().accent))
+                                    .on_press(move || music::seek(start_ms))
+                                    .child(
+                                        text(label)
+                                            .text_base()
+                                            .style_when(is_active, |s| s.text_lg().font_weight(FontWeight::BOLD).text_color(theme().foreground))
+                                            .style_when(move || !is_active(), |s| s.text_color(theme().muted_foreground)),
+                                    )
+                                    .into_element()
+                            } else {
+                                text(label)
+                                    .text_base()
+                                    .text_color(if timed { theme().muted_foreground } else { theme().foreground })
+                                    .into_element()
+                            }
+                        })),
+                )
+                .into_element()
+        }))
 }
 
 /// What is queued, in the order it plays. Pressed, a track plays; the cross takes it out.

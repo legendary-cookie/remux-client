@@ -66,19 +66,21 @@ fn components(components: &nsh_platform_macos::Components) {
     player::mpv_mac::register(components);
 }
 
-/// The app's own native components on Linux: the video player (mpv).
+/// The app's own native components on Linux: the video player (mpv) and music queue.
 #[cfg(target_os = "linux")]
 #[native_components(linux)]
 fn components(components: &nsh_platform_linux::Components) {
     player::mpv_linux::register(components);
+    music::desktop::register(components);
     linux::start();
 }
 
-/// The app's own native components on Windows: the video player (mpv).
+/// The app's own native components on Windows: the video player (mpv) and music queue.
 #[cfg(target_os = "windows")]
 #[native_components(windows)]
 fn components(components: &nsh_platform_windows::Components) {
     player::mpv_win::register(components);
+    music::desktop::register(components);
 }
 
 /// The app's root: signs in, then shows the shell.

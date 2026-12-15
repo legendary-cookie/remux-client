@@ -157,11 +157,15 @@ pub fn media_info(item: &Media, place: usize) -> impl IntoElement {
         .when(is_tv(), |v| v.mx_3())
         .focusable(true)
         .focus_visible(|s| s.bg(group()))
-        .capture_keys(tv_focus::capture(&["up"]))
-        .on_key_down(move |event: &nsh_core::keyboard::KeyEvent| {
-            if event.key.as_ref() == "ArrowUp" {
+        .capture_keys(tv_focus::capture(&["up", "down"]))
+        .on_key_down(move |event: &nsh_core::keyboard::KeyEvent| match event.key.as_ref() {
+            "ArrowUp" => {
                 focus.to_row_before(place);
             }
+            "ArrowDown" => {
+                focus.to_row_after(Some(place));
+            }
+            _ => {}
         })
         .child(text("About").px(px(if is_tv() { 12.0 } else { 24.0 })).text_xl().font_weight(FontWeight::SEMIBOLD).text_color(theme().foreground))
         .child(

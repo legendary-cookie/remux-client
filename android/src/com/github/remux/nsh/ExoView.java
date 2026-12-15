@@ -50,7 +50,6 @@ import java.util.List;
 public final class ExoView extends FrameLayout {
     private static final String TAG = "Remux";
     private static final int RESIZE_MODE_FIT = 0;
-    private static final int RESIZE_MODE_FILL = 3;
     private static final int RESIZE_MODE_ZOOM = 4;
 
     private final Handler main = new Handler(Looper.getMainLooper());
@@ -58,6 +57,7 @@ public final class ExoView extends FrameLayout {
     private ExoPlayer player;
     private float aspect = 16f / 9f;
     private int resizeMode = RESIZE_MODE_FIT;
+    private float zoomScale = 1.0f;
 
     private volatile String state = "{}";
     private String error = "";
@@ -99,42 +99,46 @@ public final class ExoView extends FrameLayout {
     @Override
     protected void onLayout(boolean changed, int left, int top, int right, int bottom) {
         int width = right - left, height = bottom - top;
-        int w;
-        int h;
-        if (resizeMode == RESIZE_MODE_FILL) {
-            w = width;
-            h = height;
-        } else if (resizeMode == RESIZE_MODE_ZOOM) {
-            w = width;
-            h = Math.round(width / aspect);
+        int w = width;
+        int h = Math.round(width / aspect);
+        if (resizeMode == RESIZE_MODE_ZOOM) {
             if (h < height) {
                 h = height;
                 w = Math.round(height * aspect);
             }
-        } else {
-            w = width;
-            h = Math.round(width / aspect);
-            if (h > height) {
-                h = height;
-                w = Math.round(height * aspect);
-            }
+        } else if (h > height) {
+            h = height;
+            w = Math.round(height * aspect);
         }
         int x = (width - w) / 2, y = (height - h) / 2;
         surface.layout(x, y, x + w, y + h);
         pictures.layout(x, y, x + w, y + h);
     }
 
-    /** Maps `aspectMode` prop values: `fit` -> RESIZE_MODE_FIT, `fill` -> RESIZE_MODE_ZOOM, `zoom` -> RESIZE_MODE_FILL. */
+    /**
+     * Maps `aspectMode` prop values while preserving aspect ratio:
+     * `fit` -> RESIZE_MODE_FIT (scale 1.0), `fill` -> RESIZE_MODE_ZOOM (scale 1.0),
+     * `zoom` -> RESIZE_MODE_FIT with centered 1.15x zoom scale.
+     */
     public void setAspectMode(String mode) {
-        int next = RESIZE_MODE_FIT;
+        int nextMode = RESIZE_MODE_FIT;
+        float nextScale = 1.0f;
         if ("fill".equals(mode)) {
-            next = RESIZE_MODE_ZOOM;
+            nextMode = RESIZE_MODE_ZOOM;
         } else if ("zoom".equals(mode)) {
-            next = RESIZE_MODE_FILL;
+            nextMode = RESIZE_MODE_FIT;
+            nextScale = 1.15f;
         }
-        if (next != resizeMode) {
-            resizeMode = next;
+        if (nextMode != resizeMode) {
+            resizeMode = nextMode;
             requestLayout();
+        }
+        if (nextScale != zoomScale) {
+            zoomScale = nextScale;
+            surface.setScaleX(zoomScale);
+            surface.setScaleY(zoomScale);
+            pictures.setScaleX(zoomScale);
+            pictures.setScaleY(zoomScale);
         }
     }
 
