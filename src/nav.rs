@@ -192,8 +192,7 @@ pub fn can_go_back() -> bool {
     nav().with(|nav| !nav.stacks[nav.place.index()].is_empty())
 }
 
-/// Shows `place` with `routes` over it (the web: the pages of an address, `address.rs`).
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+/// Shows `place` with `routes` over it (browser hash routing on web, `remux://` deep links on native).
 pub fn show(place: Place, routes: Vec<Route>) {
     let same = nav().with_untracked(|nav| nav.place == place && nav.stacks[place.index()] == routes);
     if same {

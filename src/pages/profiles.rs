@@ -53,9 +53,10 @@ pub fn profile_picker() -> AnyElement {
         return view().flex_1().bg(theme().background).into_element();
     }
 
-    // Back / Escape cancels and returns to the active session's shell.
+    // Back / Escape cancels and returns to the active session's shell when a session already exists.
+    // On a cold-launch picker (no session yet), Back does not dismiss to an empty login screen.
     crate::back::on_back(|| {
-        if profile_picker_active() {
+        if profile_picker_active() && untracked(hooks::session).is_some() {
             close_profile_picker();
             true
         } else {
@@ -84,7 +85,7 @@ pub fn profile_picker() -> AnyElement {
         .flex_1()
         .bg(theme().background)
         .on_key_down(|event: &KeyEvent| {
-            if event.key.as_ref() == "Escape" {
+            if event.key.as_ref() == "Escape" && untracked(hooks::session).is_some() {
                 close_profile_picker();
             }
         })

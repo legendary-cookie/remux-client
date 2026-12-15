@@ -93,19 +93,21 @@ pub fn App() -> impl IntoElement {
     if ui::tokens::is_tv() {
         linux::tv_size();
     }
-    // Show the household profile picker before entering the shell when configured and 2+ accounts exist.
-    if pages::profiles::should_show_on_launch(untracked(settings::settings).profile_picker_on_launch, session::accounts().len()) {
+    // Show the household profile picker right at launch when configured and 2+ accounts exist,
+    // without blocking on last-account sign-in restoration so an expired/unreachable last account
+    // never prevents choosing another profile.
+    let launch_picker = pages::profiles::should_show_on_launch(
+        untracked(settings::settings).profile_picker_on_launch,
+        session::accounts().len(),
+    );
+    if launch_picker {
         pages::profiles::open_profile_picker();
     }
     // The account used last, if its token is still good; else the login screen.
-    let restoring = resource(|| Some(()), |(), _| async { hooks::sign_in().await.map_err(|error| error.to_string()) });
-    // If initial restore ends on the login screen, dismiss the launch profile picker so signing in
-    // proceeds straight into the shell.
-    effect(move || {
-        if restoring.get() == Some(false) || restoring.error().is_some() {
-            pages::profiles::close_profile_picker();
-        }
-    });
+    let restoring = resource(
+        move || (!launch_picker).then_some(()),
+        |(), _| async { hooks::sign_in().await.map_err(|error| error.to_string()) },
+    );
     // The server can't be reached: what is downloaded plays without it.
     effect(move || {
         if let Some(error) = restoring.error() {
@@ -122,13 +124,11 @@ pub fn App() -> impl IntoElement {
             .child(dynamic(move || {
                 if hooks::offline() {
                     untracked(|| pages::offline::offline().into_element())
+                } else if pages::profiles::profile_picker_active() {
+                    untracked(pages::profiles::profile_picker)
                 } else if hooks::session().is_some() {
-                    if pages::profiles::profile_picker_active() {
-                        untracked(pages::profiles::profile_picker)
-                    } else {
-                        untracked(|| shell::shell().into_element())
-                    }
-                } else if restoring.get().is_some() || restoring.error().is_some() {
+                    untracked(|| shell::shell().into_element())
+                } else if launch_picker || restoring.get().is_some() || restoring.error().is_some() {
                     untracked(|| pages::login::login().into_element())
                 } else {
                     view().flex_1().items_center().justify_center().child(ui::spinner()).into_element()

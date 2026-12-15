@@ -61,8 +61,51 @@ thread_local! {
     static LAST_ACTIVITY_MS: Cell<f64> = const { Cell::new(0.0) };
 }
 
-#[derive(Clone, Default, PartialEq)]
-struct Backdrops(Vec<ScreensaverItem>);
+/// Pure, deduplicated bounded backdrop cache so session switches clear cleanly and are unit-testable.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BackdropCache {
+    items: Vec<ScreensaverItem>,
+}
+
+impl BackdropCache {
+    pub fn register(&mut self, incoming: Vec<ScreensaverItem>) {
+        if incoming.is_empty() {
+            return;
+        }
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut merged = Vec::with_capacity(MAX_BACKDROPS);
+        for item in incoming.into_iter().chain(self.items.iter().cloned()) {
+            if item.backdrop_url.is_empty() || !seen.insert(item.backdrop_url.clone()) {
+                continue;
+            }
+            merged.push(item);
+            if merged.len() >= MAX_BACKDROPS {
+                break;
+            }
+        }
+        self.items = merged;
+    }
+
+    pub fn clear(&mut self) {
+        self.items.clear();
+    }
+
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    pub fn get_wrapped(&self, index: usize) -> Option<ScreensaverItem> {
+        if self.is_empty() {
+            None
+        } else {
+            Some(self.items[index % self.items.len()].clone())
+        }
+    }
+}
 
 #[derive(Clone, Copy, Default, PartialEq)]
 struct Active(bool);
@@ -84,20 +127,18 @@ pub fn register_backdrops(items: Vec<ScreensaverItem>) {
     if items.is_empty() {
         return;
     }
-    global::<Backdrops>().update(|slot| {
-        let mut seen: HashSet<String> = HashSet::new();
-        let mut merged = Vec::with_capacity(MAX_BACKDROPS);
-        for item in items.into_iter().chain(slot.0.iter().cloned()) {
-            if item.backdrop_url.is_empty() || !seen.insert(item.backdrop_url.clone()) {
-                continue;
-            }
-            merged.push(item);
-            if merged.len() >= MAX_BACKDROPS {
-                break;
-            }
-        }
-        slot.0 = merged;
-    });
+    global::<BackdropCache>().update(|cache| cache.register(items));
+}
+
+/// Clears cached backdrops and deactivates the screensaver (called on session switch / shell cleanup)
+/// so another profile's titles and artwork are never shown.
+pub fn clear_backdrops() {
+    global::<BackdropCache>().update(BackdropCache::clear);
+    let active = global::<Active>();
+    if active.with_untracked(|a| a.0) {
+        active.set(Active(false));
+    }
+    LAST_ACTIVITY_MS.with(|ts| ts.set(nsh_core::time::unix_ms()));
 }
 
 /// Records user activity (key, pointer, scroll, or navigation) and dismisses the screensaver if active.
@@ -159,7 +200,7 @@ pub fn screensaver_host() -> impl IntoElement {
                 }
                 let last = ensure_activity_initialized();
                 let idle_secs = ((nsh_core::time::unix_ms() - last).max(0.0) / 1000.0) as u64;
-                let count = global::<Backdrops>().with_untracked(|b| b.0.len());
+                let count = global::<BackdropCache>().with_untracked(BackdropCache::len);
                 let want = ScreensaverState::should_activate(idle_secs, threshold, video_playing, count);
                 let active = global::<Active>();
                 if active.with_untracked(|a| a.0) != want {
@@ -181,9 +222,9 @@ fn screensaver_overlay() -> impl IntoElement {
     let clock_text = signal(current_clock());
 
     // Preserve TV focus target while screensaver is mounted and restore on dismiss.
-    crate::tv_focus::push_sheet_return(None);
-    cleanup(|| {
-        crate::tv_focus::pop_sheet_return();
+    let entry_id = crate::tv_focus::push_sheet_return(None);
+    cleanup(move || {
+        crate::tv_focus::remove_sheet_return(entry_id);
     });
 
     set_timeout(Duration::from_millis(50), move || overlay_ref.focus());
@@ -196,7 +237,7 @@ fn screensaver_overlay() -> impl IntoElement {
                 break;
             }
             owner.run(|| {
-                let count = global::<Backdrops>().with_untracked(|b| b.0.len());
+                let count = global::<BackdropCache>().with_untracked(BackdropCache::len);
                 slide_index.update(|idx| *idx = ScreensaverState::next_slide_index(*idx, count));
                 clock_text.set(current_clock());
             });
@@ -205,13 +246,7 @@ fn screensaver_overlay() -> impl IntoElement {
 
     let current_slide = computed(move || {
         let idx = slide_index.get();
-        global::<Backdrops>().with(|b| {
-            if b.0.is_empty() {
-                None
-            } else {
-                Some(b.0[idx % b.0.len()].clone())
-            }
-        })
+        global::<BackdropCache>().with(|cache| cache.get_wrapped(idx))
     });
 
     view()
@@ -290,7 +325,40 @@ fn screensaver_overlay() -> impl IntoElement {
 
 #[cfg(test)]
 mod tests {
-    use super::ScreensaverState;
+    use super::{BackdropCache, ScreensaverItem, ScreensaverState};
+
+    #[test]
+    fn backdrop_cache_register_deduplicates_and_clears_on_session_switch() {
+        let mut cache = BackdropCache::default();
+        assert!(cache.is_empty());
+        assert_eq!(cache.get_wrapped(0), None);
+
+        cache.register(vec![
+            ScreensaverItem {
+                title: "Movie A".into(),
+                year: Some("2025".into()),
+                backdrop_url: "https://server/a.jpg".into(),
+            },
+            ScreensaverItem {
+                title: "Duplicate".into(),
+                year: None,
+                backdrop_url: "https://server/a.jpg".into(),
+            },
+            ScreensaverItem {
+                title: "Empty URL".into(),
+                year: None,
+                backdrop_url: String::new(),
+            },
+        ]);
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.get_wrapped(0).map(|s| s.title), Some("Movie A".to_owned()));
+
+        cache.clear();
+        assert!(cache.is_empty());
+        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.get_wrapped(0), None);
+        assert!(!ScreensaverState::should_activate(900, Some(5), false, cache.len()));
+    }
 
     #[test]
     fn screensaver_activation_threshold() {

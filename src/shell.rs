@@ -64,6 +64,14 @@ pub fn shell() -> impl IntoElement {
     // The web: an address for each page, which the browser's back, forward and reload follow.
     #[cfg(target_arch = "wasm32")]
     crate::address::start();
+    // Native platforms: listen for `remux://` OS deep links.
+    #[cfg(not(target_arch = "wasm32"))]
+    crate::address::start_deep_links();
+    // Live server-push WebSocket sync (watched/favorite updates and library changes).
+    crate::server::ws::start();
+    // Clear ambient screensaver backdrops when the shell unmounts / profile switches so another
+    // profile's titles and artwork never linger across sessions.
+    cleanup(crate::components::clear_backdrops);
     // Where downloads were left while offline, told to the server now that it is there.
     if crate::downloads::available() {
         spawn(crate::downloads::sync(crate::hooks::server()));

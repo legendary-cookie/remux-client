@@ -102,6 +102,24 @@ public final class ExoView extends FrameLayout {
         surface = new SurfaceView(context);
         // The screen stays on while the picture shows.
         surface.setKeepScreenOn(true);
+        surface.getHolder().addCallback(new SurfaceHolder.Callback() {
+            @Override
+            public void surfaceCreated(SurfaceHolder holder) {
+                if (matchFrameRate && loaded) {
+                    scheduleFrameRateMatch();
+                }
+            }
+
+            @Override
+            public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
+            }
+
+            @Override
+            public void surfaceDestroyed(SurfaceHolder holder) {
+                main.removeCallbacks(applyFrameRateRunnable);
+                appliedFrameRate = 0f;
+            }
+        });
         addView(surface, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT, Gravity.CENTER));
         // Subtitles that are pictures, over the video.
         pictures = new PictureCues(context);
@@ -263,6 +281,7 @@ public final class ExoView extends FrameLayout {
         selector = new DefaultTrackSelector(context);
         ExoPlayer created = new ExoPlayer.Builder(context)
                 .setTrackSelector(selector)
+                .setVideoChangeFrameRateStrategy(C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_OFF)
                 .setRenderersFactory(renderers(context, passthrough)
                         .setEnableDecoderFallback(true)
                         .setMediaCodecSelector(ExoView::decoders))
@@ -426,8 +445,7 @@ public final class ExoView extends FrameLayout {
             }
             passthrough = wantPassthrough;
             ExoPlayer p = exo();
-            main.removeCallbacks(applyFrameRateRunnable);
-            pendingFrameRate = 0f;
+            resetFrameRate();
             error = "";
             cues = "";
             pictures.show(new ArrayList<>());

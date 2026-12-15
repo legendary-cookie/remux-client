@@ -11,7 +11,8 @@ use uuid::Uuid;
 use crate::media::{Catalog, CatalogId, Media, MediaType};
 
 mod jellyfin;
-pub use jellyfin::{JellyfinServer, LyricLine, QuickConnectRequest, active_lyric_index};
+pub mod ws;
+pub use jellyfin::{JellyfinServer, LyricLine, QuickConnectRequest, WatchProvider, active_lyric_index, provider_tag};
 
 /// What to fetch from the server. Doubles as the cache key.
 #[derive(Builder, Debug, Hash, Clone, PartialEq, Eq)]
@@ -43,6 +44,10 @@ pub struct MediaQuery {
 
     #[builder(default)]
     pub genres: Vec<String>,
+
+    /// Only items carrying any of these tags (e.g. `"provider:Netflix"`).
+    #[builder(default)]
+    pub tags: Vec<String>,
 
     /// Leave out items that have been watched.
     #[builder(default = false)]
@@ -128,6 +133,7 @@ thread_local! {
     static LIVE_TV: Kept<Uuid, bool> = Kept::new();
     static MUSIC: Kept<Uuid, bool> = Kept::new();
     static MEDIA: Kept<(u32, Uuid, MediaQuery), Vec<Media>> = Kept::new();
+    static WATCH_PROVIDERS: Kept<(u32, String, Uuid), Vec<WatchProvider>> = Kept::new();
 }
 
 /// The user's views, from which the libraries and the rows of the home screen are made: asked
@@ -189,4 +195,17 @@ pub async fn get_media_cached(
     let media = server.media(query).await?;
     MEDIA.with(|kept| kept.put(key, media.clone()));
     Ok(media)
+}
+
+/// Cached streaming watch providers for Discover service hubs (keyed by server origin + user).
+pub async fn get_watch_providers_cached(
+    server: Arc<JellyfinServer>,
+) -> Result<Vec<WatchProvider>, anyhow::Error> {
+    let key = (cache_epoch(), server.address().to_owned(), server.user_id());
+    if let Some(providers) = WATCH_PROVIDERS.with(|kept| kept.get(&key)) {
+        return Ok(providers);
+    }
+    let providers = server.watch_providers().await?;
+    WATCH_PROVIDERS.with(|kept| kept.put(key, providers.clone()));
+    Ok(providers)
 }

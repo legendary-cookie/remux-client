@@ -10,7 +10,7 @@ use crate::components::{media_grid, media_row, page_header};
 use crate::hooks::server;
 use crate::media::{CardVariant, Genre, MediaType, Sort};
 use crate::nav;
-use crate::server::{self as api, MediaQuery};
+use crate::server::{self as api, MediaQuery, WatchProvider};
 use crate::ui::{self, tokens::{glass, is_wide, motion}};
 
 /// The kinds of thing Discover looks for, and what each is called.
@@ -31,6 +31,7 @@ struct Filter {
     /// What is looked for: all there is when none of what is offered is chosen.
     types: Vec<MediaType>,
     genre: Option<Genre>,
+    provider: Option<WatchProvider>,
     sort: Sort,
     descending: bool,
     search: String,
@@ -38,7 +39,7 @@ struct Filter {
 
 impl Default for Filter {
     fn default() -> Self {
-        Self { types: Vec::new(), genre: None, sort: Sort::Popular, descending: true, search: String::new() }
+        Self { types: Vec::new(), genre: None, provider: None, sort: Sort::Popular, descending: true, search: String::new() }
     }
 }
 
@@ -74,9 +75,35 @@ pub fn discover() -> AnyElement {
             }
         });
     });
-    // Live TV only for who has it; Popular and Trending are a Remux server's.
+    // Live TV only for who has it; Popular, Trending and Streaming Service Hubs are a Remux server's.
     let live_tv = resource(|| Some(()), |(), _| async { api::get_live_tv_cached(server()).await.map_err(|error| error.to_string()) });
     let remux = resource(|| Some(()), |(), _| async { Ok::<_, String>(server().is_remux().await) });
+    let providers = resource(
+        move || {
+            (remux.get() == Some(true)).then(|| {
+                let srv = server();
+                (srv.address().to_owned(), srv.user_id(), crate::refresh::pulls())
+            })
+        },
+        |_, _| async { api::get_watch_providers_cached(server()).await.map_err(|error| error.to_string()) },
+    );
+    // Clear any stale provider selection when switching to a non-Remux server or a server/user
+    // that does not offer that provider.
+    effect(move || {
+        let is_remux = remux.get();
+        let loaded_providers = providers.get();
+        untracked(move || {
+            let current = filter().with_untracked(|f| f.provider.clone());
+            let Some(active) = current else { return };
+            let invalid = is_remux == Some(false)
+                || loaded_providers.as_ref().is_some_and(|list| {
+                    !list.iter().any(|p| p.name.eq_ignore_ascii_case(&active.name))
+                });
+            if invalid {
+                filter().update(|f| f.provider = None);
+            }
+        });
+    });
     let types_open = signal(false);
     let scroll_ref = element_ref();
     // The result rows far from the screen draw no cards.
@@ -115,14 +142,21 @@ pub fn discover() -> AnyElement {
                 let chosen = chosen();
                 let offered = offered();
                 let sort = sort();
+                let service_providers = if remux.get() == Some(true) {
+                    providers.get().unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
                 untracked(move || {
-                    let header = header(chosen.clone(), offered.clone(), &state, sort, types_open, genres_open, sort_open, searched);
+                    let header = header(chosen.clone(), offered.clone(), &state, sort, service_providers, types_open, genres_open, sort_open, searched);
                     let searching = !state.search.trim().is_empty();
                     let genres: Vec<String> = state.genre.iter().map(|genre| genre.name.clone()).collect();
+                    let tags: Vec<String> = state.provider.iter().map(|p| api::provider_tag(&p.name)).collect();
                     if !searching {
                         let query = MediaQuery::builder()
                             .types(chosen)
                             .genres(genres)
+                            .tags(tags)
                             .descending(state.descending)
                             .sort(sort)
                             .build();
@@ -149,6 +183,7 @@ pub fn discover() -> AnyElement {
                                     let query = MediaQuery::builder()
                                         .types(vec![kind.clone()])
                                         .genres(if films { genres.clone() } else { Vec::new() })
+                                        .tags(if films { tags.clone() } else { Vec::new() })
                                         .search_query(state.search.trim().to_owned())
                                         .limit(20)
                                         .build();
@@ -199,6 +234,7 @@ fn header(
     offered: Vec<(MediaType, &'static str)>,
     state: &Filter,
     sort: Sort,
+    providers: Vec<WatchProvider>,
     types_open: Signal<bool>,
     genres_open: Signal<bool>,
     sort_open: Signal<bool>,
@@ -269,6 +305,48 @@ fn header(
                     })),
             ),
         )
+        // Streaming service hubs (Netflix, Apple TV+, Disney+, etc.) on Remux servers.
+        // Shown during browse, and also when a provider filter is active during search so users
+        // can always see and clear the active tag filter.
+        .child(((!searching && !providers.is_empty()) || (searching && state.provider.is_some())).then(|| {
+            let active_provider = state.provider.clone();
+            let shown_providers: Vec<WatchProvider> = if searching {
+                active_provider.clone().into_iter().collect()
+            } else {
+                providers
+            };
+            scroll().horizontal().scrollbar(false).child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(active_provider.is_some().then(|| {
+                        ui::icon_button(ui::Size::Regular, Phosphor::X, "Clear streaming service", || {
+                            filter().update(|filter| filter.provider = None);
+                        })
+                    }))
+                    .children(shown_providers.into_iter().map(move |provider| {
+                        let selected = active_provider
+                            .as_ref()
+                            .is_some_and(|cur| cur.name.eq_ignore_ascii_case(&provider.name));
+                        let label = provider.name.clone();
+                        chip(label, selected, move || {
+                            let picked = provider.clone();
+                            filter().update(|filter| {
+                                if filter
+                                    .provider
+                                    .as_ref()
+                                    .is_some_and(|cur| cur.name.eq_ignore_ascii_case(&picked.name))
+                                {
+                                    filter.provider = None;
+                                } else {
+                                    filter.provider = Some(picked);
+                                }
+                            });
+                        })
+                    })),
+            )
+        }))
 }
 
 /// The kinds to choose: added to what is chosen, or taken from it; the last one cannot go.

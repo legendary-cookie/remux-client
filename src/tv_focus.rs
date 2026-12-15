@@ -40,16 +40,28 @@ thread_local! {
     static MENU: Cell<Option<ElementRef>> = const { Cell::new(None) };
     static MUSIC_BAR: Cell<Option<(u64, ElementRef)>> = const { Cell::new(None) };
     static NEXT: Cell<u64> = const { Cell::new(1) };
+    /// Monotonic restore generation: incremented on every sheet open/close so delayed restore
+    /// timers from obsolete closes never steal focus from a newer modal.
+    static RESTORE_GEN: Cell<u64> = const { Cell::new(0) };
     /// The scopes there are, the last made last: the menu goes down into the top one.
     static STACK: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
-    /// Saved focus targets across nested modal sheets.
+    /// Saved focus targets across nested/overlapping modal sheets, keyed by unique entry id.
     static SHEET_RETURNS: RefCell<FocusRestoreStack> = RefCell::default();
 }
 
-/// Pure, LIFO stack of focus return targets across nested sheets and modals.
+/// Outcome of removing a specific modal entry from [`FocusHistory`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemoveOutcome<T> {
+    /// The removed entry was the topmost active modal: restore focus to `Some(target)` or fallback.
+    RestoreTop(Option<T>),
+    /// The removed entry was beneath a newer modal (or absent): do not steal focus from the top modal.
+    RemovedNonTop,
+}
+
+/// Pure, keyed stack of focus return targets across nested/overlapping sheets and modals.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FocusHistory<T> {
-    stack: Vec<Option<T>>,
+    stack: Vec<(u64, Option<T>)>,
 }
 
 impl<T> Default for FocusHistory<T> {
@@ -64,12 +76,36 @@ impl<T> FocusHistory<T> {
         Self::default()
     }
 
-    pub fn push(&mut self, target: Option<T>) {
-        self.stack.push(target);
+    /// Pushes a keyed modal entry onto the top of the stack.
+    pub fn push_entry(&mut self, id: u64, target: Option<T>) {
+        self.stack.push((id, target));
     }
 
+    /// Removes the entry with `id`. Only returns [`RemoveOutcome::RestoreTop`] when `id` was the
+    /// topmost active modal; closing an older obscured sheet removes only its own entry without
+    /// stealing focus from a newer top sheet.
+    pub fn remove_entry(&mut self, id: u64) -> RemoveOutcome<T> {
+        let Some(pos) = self.stack.iter().rposition(|(entry_id, _)| *entry_id == id) else {
+            return RemoveOutcome::RemovedNonTop;
+        };
+        let is_top = pos + 1 == self.stack.len();
+        let (_, target) = self.stack.remove(pos);
+        if is_top {
+            RemoveOutcome::RestoreTop(target)
+        } else {
+            RemoveOutcome::RemovedNonTop
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn push(&mut self, target: Option<T>) {
+        let id = self.stack.last().map_or(1, |(id, _)| id + 1);
+        self.push_entry(id, target);
+    }
+
+    #[allow(dead_code)]
     pub fn pop(&mut self) -> Option<T> {
-        self.stack.pop().flatten()
+        self.stack.pop().and_then(|(_, target)| target)
     }
 
     #[allow(dead_code)]
@@ -90,6 +126,14 @@ impl<T> FocusHistory<T> {
 
 /// Focus restoration stack for modal sheets.
 pub type FocusRestoreStack = FocusHistory<ElementRef>;
+
+fn bump_restore_gen() -> u64 {
+    RESTORE_GEN.with(|slot| {
+        let next = slot.get().wrapping_add(1);
+        slot.set(next);
+        next
+    })
+}
 
 fn next_id() -> u64 {
     NEXT.with(|next| {
@@ -268,21 +312,28 @@ fn recent_pressed() -> Option<ElementRef> {
     PRESSED.with(Cell::get).filter(|(_, at)| now - at < 1000.0).map(|(target, _)| target)
 }
 
-/// Saves `target` (or the most recently pressed focusable view) to restore when a sheet closes.
-pub fn push_sheet_return(target: Option<ElementRef>) {
+/// Saves `target` (or the most recently pressed focusable view) under a unique modal entry id
+/// and cancels any pending obsolete focus-restore timers from earlier sheet closes.
+pub fn push_sheet_return(target: Option<ElementRef>) -> u64 {
     let saved = target.or_else(recent_pressed);
-    SHEET_RETURNS.with(|stack| stack.borrow_mut().push(saved));
+    let entry_id = next_id();
+    bump_restore_gen();
+    SHEET_RETURNS.with(|stack| stack.borrow_mut().push_entry(entry_id, saved));
+    entry_id
 }
 
-/// Pops the top sheet return target and schedules deterministic focus restoration when keys drive
-/// the app. Falls back to `Scope::top().to_play()` or `to_first(place)` if none was saved.
-pub fn pop_sheet_return() -> bool {
-    let saved = SHEET_RETURNS.with(|stack| stack.borrow_mut().pop());
-    if !crate::ui::tokens::keys_now() {
-        return false;
+/// Removes the modal entry for `entry_id` and schedules focus restoration ONLY if it was the
+/// topmost active modal and keys drive the app.
+pub fn remove_sheet_return(entry_id: u64) -> bool {
+    let outcome = SHEET_RETURNS.with(|stack| stack.borrow_mut().remove_entry(entry_id));
+    match outcome {
+        RemoveOutcome::RestoreTop(saved) if crate::ui::tokens::keys_now() => {
+            let generation = bump_restore_gen();
+            global::<SheetRestore>().set(SheetRestore(Some((saved, generation))));
+            true
+        }
+        _ => false,
     }
-    global::<SheetRestore>().set(SheetRestore(Some((saved, next_id()))));
-    true
 }
 
 thread_local! {
@@ -376,12 +427,13 @@ pub fn give_back() {
         }
     });
     effect(|| {
-        if let SheetRestore(Some((saved, _))) = global::<SheetRestore>().get()
+        if let SheetRestore(Some((saved, generation))) = global::<SheetRestore>().get()
             && crate::ui::tokens::keys_now()
         {
-            // Once the sheet's dismiss animation finishes.
+            // Once the sheet's dismiss animation finishes; bail out if a newer modal opened or
+            // another restore superseded `generation` in the meantime.
             set_timeout(std::time::Duration::from_millis(220), move || {
-                if !crate::ui::tokens::keys_now() {
+                if !crate::ui::tokens::keys_now() || RESTORE_GEN.with(Cell::get) != generation {
                     return;
                 }
                 if let Some(target) = saved {
@@ -525,7 +577,7 @@ pub fn to_first(place: crate::nav::Place) {
 
 #[cfg(test)]
 mod tests {
-    use super::FocusHistory;
+    use super::{FocusHistory, RemoveOutcome};
 
     #[test]
     fn focus_history_push_pop_and_empty_fallback() {
@@ -545,17 +597,36 @@ mod tests {
     #[test]
     fn focus_history_preserves_nested_sheet_order_with_missing_targets() {
         let mut history = FocusHistory::<&'static str>::default();
-        history.push(Some("hero-play"));
-        history.push(None);
-        history.push(Some("settings-playback"));
+        history.push_entry(1, Some("hero-play"));
+        history.push_entry(2, None);
+        history.push_entry(3, Some("settings-playback"));
         assert_eq!(history.len(), 3);
 
         // Innermost sheet restores its own target.
-        assert_eq!(history.pop(), Some("settings-playback"));
-        // Middle sheet had no saved target -> None triggers fallback without losing outer target.
-        assert_eq!(history.pop(), None);
+        assert_eq!(history.remove_entry(3), RemoveOutcome::RestoreTop(Some("settings-playback")));
+        // Middle sheet had no saved target -> RestoreTop(None) triggers fallback without losing outer target.
+        assert_eq!(history.remove_entry(2), RemoveOutcome::RestoreTop(None));
         // Outermost sheet still restores its original target.
-        assert_eq!(history.pop(), Some("hero-play"));
+        assert_eq!(history.remove_entry(1), RemoveOutcome::RestoreTop(Some("hero-play")));
+        assert!(history.is_empty());
+    }
+
+    #[test]
+    fn focus_history_out_of_order_close_does_not_steal_focus_from_newer_top_sheet() {
+        let mut history = FocusHistory::<&'static str>::new();
+        history.push_entry(10, Some("card-1"));
+        history.push_entry(20, Some("item-menu-row"));
+        assert_eq!(history.len(), 2);
+
+        // Older sheet (10) closes underneath newer top sheet (20): remove only 10, do NOT restore.
+        assert_eq!(history.remove_entry(10), RemoveOutcome::RemovedNonTop);
+        assert_eq!(history.len(), 1);
+
+        // Closing already-removed id is a safe no-op.
+        assert_eq!(history.remove_entry(10), RemoveOutcome::RemovedNonTop);
+
+        // Newer top sheet (20) still restores its own target when it later closes.
+        assert_eq!(history.remove_entry(20), RemoveOutcome::RestoreTop(Some("item-menu-row")));
         assert!(history.is_empty());
     }
 

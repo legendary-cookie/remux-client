@@ -43,6 +43,13 @@ pub fn pull() {
     global::<Busy>().set(Busy(true));
 }
 
+/// Silently invalidates cached responses and refreshes reactive pages (e.g. on server-pushed
+/// `LibraryChanged` WebSocket events) without showing the pull-to-refresh spinner.
+pub fn bump() {
+    crate::server::invalidate_cache();
+    global::<Pulls>().update(|pulls| pulls.0 = pulls.0.wrapping_add(1));
+}
+
 /// Turns the spinner of a pull off again after a while: made once, by the shell. Not a timer of
 /// [`pull`]'s caller: that is a listener of what the pull makes again (the hero, Discover's
 /// scroll view), and a timer goes with its owner, which left the spinner turning for good.

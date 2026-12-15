@@ -10,6 +10,8 @@
 //! c and the digits.
 
 use std::collections::{HashMap, HashSet};
+#[cfg(target_os = "linux")]
+use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
@@ -296,6 +298,37 @@ pub fn is_open_atomic() -> bool {
     PLAYER_OPEN.load(Ordering::Relaxed)
 }
 
+#[cfg(target_os = "linux")]
+static GAMEPAD_ACTIONS: LazyLock<Mutex<VecDeque<MediaKeyAction>>> = LazyLock::new(Default::default);
+
+/// Queues a gamepad media action directly inside the app (zero XTest injection to other windows).
+#[cfg(target_os = "linux")]
+pub fn push_gamepad_action(action: MediaKeyAction) {
+    if !is_open_atomic() {
+        return;
+    }
+    if let Ok(mut queue) = GAMEPAD_ACTIONS.lock() {
+        if queue.len() < 16 {
+            queue.push_back(action);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn drain_gamepad_actions() -> Vec<MediaKeyAction> {
+    GAMEPAD_ACTIONS
+        .lock()
+        .map(|mut q| q.drain(..).collect())
+        .unwrap_or_default()
+}
+
+#[cfg(target_os = "linux")]
+fn clear_gamepad_actions() {
+    if let Ok(mut q) = GAMEPAD_ACTIONS.lock() {
+        q.clear();
+    }
+}
+
 /// Hardware remote media keys, keyboard shortcuts, and live TV channel keys.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MediaKeyAction {
@@ -312,6 +345,93 @@ pub enum MediaKeyAction {
     CycleAspect,
     SkipSegment,
     ShowShortcuts,
+}
+
+/// Horizontal touch/click zone on the video surface for double-tap seeking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TapZone {
+    Left,
+    Center,
+    Right,
+}
+
+/// Detects double-taps (within 320 ms) and accumulates chained taps in the Left/Right zones.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct DoubleTapSeek {
+    last_zone: Option<TapZone>,
+    last_ms: f64,
+    accumulated_steps: i32,
+}
+
+impl DoubleTapSeek {
+    pub const WINDOW_MS: f64 = 320.0;
+
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Processes a tap in `zone` at `now_ms`.
+    /// Returns `Some(accumulated_steps)` (negative for Left, positive for Right) when a double-tap
+    /// or chained tap lands within [`Self::WINDOW_MS`] in the same side zone, or `None` on a first
+    /// tap, Center tap, timeout, or zone switch.
+    pub fn on_tap(&mut self, zone: TapZone, now_ms: f64) -> Option<i32> {
+        let dir = match zone {
+            TapZone::Left => -1,
+            TapZone::Right => 1,
+            TapZone::Center => {
+                self.reset();
+                return None;
+            }
+        };
+        let within_window = self.last_zone == Some(zone)
+            && now_ms >= self.last_ms
+            && (now_ms - self.last_ms) <= Self::WINDOW_MS;
+        self.last_zone = Some(zone);
+        self.last_ms = now_ms;
+        if within_window {
+            self.accumulated_steps += dir;
+            Some(self.accumulated_steps)
+        } else {
+            self.accumulated_steps = 0;
+            None
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.last_zone = None;
+        self.last_ms = 0.0;
+        self.accumulated_steps = 0;
+    }
+}
+
+/// Steps playback rate through [`SPEEDS`] by `delta` (`-1` slower, `+1` faster).
+pub fn step_speed(current: f64, delta: i32) -> f64 {
+    let nearest = SPEEDS
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| (**a - current).abs().total_cmp(&(**b - current).abs()))
+        .map(|(idx, _)| idx)
+        .unwrap_or(2);
+    let next = (nearest as i32 + delta).clamp(0, (SPEEDS.len() - 1) as i32) as usize;
+    SPEEDS[next]
+}
+
+/// Toggles quick 2× playback speed boost, saving and restoring the prior rate.
+pub fn toggle_quick_boost(current: f64, previous: &mut Option<f64>) -> f64 {
+    if (current - 2.0).abs() < 0.01 {
+        previous.take().unwrap_or(1.0)
+    } else {
+        *previous = Some(current);
+        2.0
+    }
+}
+
+fn format_speed_label(speed: f64) -> String {
+    if (speed - 1.0).abs() < 0.01 {
+        "Normal".to_owned()
+    } else {
+        format!("{speed}×")
+    }
 }
 
 /// Maps hardware remote media keys and cross-platform playback keys to actions.
@@ -394,6 +514,8 @@ pub fn close() {
     invalidate_playback_intent();
     cancel_failover();
     PLAYER_OPEN.store(false, Ordering::Relaxed);
+    #[cfg(target_os = "linux")]
+    clear_gamepad_actions();
     if global::<Playing>().with_untracked(|playing| playing.0.is_some()) {
         global::<Playing>().set(Playing(None));
     }
@@ -403,6 +525,8 @@ fn stop() {
     invalidate_playback_intent();
     cancel_failover();
     PLAYER_OPEN.store(false, Ordering::Relaxed);
+    #[cfg(target_os = "linux")]
+    clear_gamepad_actions();
     global::<Playing>().set(Playing(None));
     // The remote goes back to where playing started: the play button of the page over the
     // place, or of the place's first page (`Scope::top` is the page made last: on Home that is
@@ -1394,6 +1518,75 @@ fn playback(
     // A keyboard's own keys (Remux's), on the web and a desktop; hardware remote media keys
     // (`map_media_key`), arrows and OK work on every device.
     let seek_step = move || untracked(crate::settings::settings).seek_step_secs.max(1) as f64;
+    let quick_boost_prev = stored(None::<f64>);
+    let set_manual_rate = move |new_rate: f64| {
+        quick_boost_prev.with(|prev| *prev = None);
+        rate.set(new_rate);
+    };
+    let toggle_boost = move || {
+        if live {
+            return;
+        }
+        let next_rate = quick_boost_prev.with(|prev| toggle_quick_boost(rate.get_untracked(), prev));
+        rate.set(next_rate);
+        show_toast(format!("Speed: {}", format_speed_label(next_rate)));
+        show_controls();
+    };
+    let adjust_speed = move |delta: i32| {
+        if live {
+            return;
+        }
+        let next_rate = step_speed(rate.get_untracked(), delta);
+        set_manual_rate(next_rate);
+        show_toast(format!("Speed: {}", format_speed_label(next_rate)));
+        show_controls();
+    };
+    let double_tap = stored(DoubleTapSeek::new());
+    let tap_seq = stored(0u32);
+    let toggle_controls_tap = move || {
+        if has_keyboard() && !is_tv() {
+            root.focus();
+        }
+        if controls.get_untracked() && !is_tv() && !paused.get_untracked() {
+            controls.set(false);
+        } else {
+            show_controls();
+        }
+    };
+    let on_surface_tap = move |zone: TapZone| {
+        if has_keyboard() && !is_tv() {
+            root.focus();
+        }
+        if live || zone == TapZone::Center {
+            double_tap.with(DoubleTapSeek::reset);
+            tap_seq.with(|seq| *seq = seq.wrapping_add(1));
+            toggle_controls_tap();
+            return;
+        }
+        let now = nsh_core::time::unix_ms();
+        let triggered = double_tap.with(|dt| dt.on_tap(zone, now));
+        let seq = tap_seq.with(|seq| {
+            *seq = seq.wrapping_add(1);
+            *seq
+        });
+        if let Some(steps) = triggered {
+            let step_secs = seek_step();
+            let dir = if steps < 0 { -1.0 } else { 1.0 };
+            let to = (position.get_untracked() + dir * step_secs).clamp(0.0, duration.get_untracked());
+            position.set(to);
+            seek_to(to * 1000.0);
+            let total_secs = steps * (step_secs as i32);
+            show_toast(format!("{total_secs:+}s"));
+        } else {
+            // Use the exact same deadline as `DoubleTapSeek::WINDOW_MS` so a second tap can never
+            // both toggle controls AND trigger a seek.
+            set_timeout(Duration::from_millis(DoubleTapSeek::WINDOW_MS as u64), move || {
+                if tap_seq.with(|cur| *cur) == seq {
+                    toggle_controls_tap();
+                }
+            });
+        }
+    };
     let next_for_key = next;
     let subtitle_cycle = subtitle_tracks.iter().filter(|(_, _, burned)| !burned).map(|(index, _, _)| *index).collect::<Vec<_>>();
     let handle_media_action = {
@@ -1470,6 +1663,14 @@ fn playback(
                 "j" | "J" => seek_by(-seek_step()),
                 "l" | "L" => seek_by(seek_step()),
                 "m" | "M" => muted.update(|muted| *muted = !*muted),
+                ">" => {
+                    adjust_speed(1);
+                    return true;
+                }
+                "<" => {
+                    adjust_speed(-1);
+                    return true;
+                }
                 "n" | "N" => {
                     if let Some(episode) = untracked(|| next_for_key.get()).flatten() {
                         play(episode);
@@ -1499,6 +1700,20 @@ fn playback(
             true
         }
     };
+
+    // Drain internal Linux gamepad media actions without injecting XTest letters into other apps.
+    #[cfg(target_os = "linux")]
+    {
+        let dispatch_gamepad = handle_media_action.clone();
+        poll_while_live(Duration::from_millis(60), move || {
+            for action in drain_gamepad_actions() {
+                if live && matches!(action, MediaKeyAction::SeekBack | MediaKeyAction::SeekForward | MediaKeyAction::SkipSegment) {
+                    continue;
+                }
+                dispatch_gamepad(action);
+            }
+        });
+    }
 
     // The keys (a remote's, a keyboard's) come to the player, not to the page under it.
     set_timeout(Duration::from_millis(100), move || root.focus());
@@ -1594,6 +1809,11 @@ fn playback(
                         handle_media_action(action);
                         return;
                     }
+                    // Shift+Right toggles quick 2× playback boost on VOD.
+                    if !live && key == "ArrowRight" && event.modifiers.shift {
+                        toggle_boost();
+                        return;
+                    }
                     // On the corner: OK is its own; any other key leaves it.
                     if on_corner.get_untracked() {
                         on_corner.set(false);
@@ -1660,19 +1880,9 @@ fn playback(
                 })
             }
         })
-        // A tap shows the controls, or hides them when they show (Remux); a TV's OK is its keys'.
-        .on_press(move || {
-            // A desktop's keys go to the player after a click on the picture (the click itself
-            // leaves the focus nowhere).
-            if has_keyboard() && !is_tv() {
-                root.focus();
-            }
-            if controls.get_untracked() && !is_tv() && !paused.get_untracked() {
-                controls.set(false);
-            } else {
-                show_controls();
-            }
-        })
+        // On a TV a tap shows/hides controls; on non-TV the 3-zone surface overlay handles both
+        // single-tap toggle and Left/Right double-tap seek.
+        .when(is_tv(), move |v| v.on_press(toggle_controls_tap))
         .child(match casting.clone() {
             Some(device) => cast_screen(&item, device).into_element(),
             #[cfg(target_arch = "wasm32")]
@@ -1707,6 +1917,32 @@ fn playback(
                 })
                 .into_element(),
         })
+        // Non-TV 3-zone tap overlay (Left 35% / Center 30% / Right 35%) for single-tap controls
+        // toggle and double-tap ±seek_step_secs seeking.
+        .child((!is_tv()).then(move || {
+            view()
+                .absolute()
+                .inset_0()
+                .flex_row()
+                .child(
+                    view()
+                        .w(Length::from(nsh_core::geometry::Percentage(0.35)))
+                        .h_full()
+                        .on_press(move || on_surface_tap(TapZone::Left)),
+                )
+                .child(
+                    view()
+                        .w(Length::from(nsh_core::geometry::Percentage(0.30)))
+                        .h_full()
+                        .on_press(move || on_surface_tap(TapZone::Center)),
+                )
+                .child(
+                    view()
+                        .w(Length::from(nsh_core::geometry::Percentage(0.35)))
+                        .h_full()
+                        .on_press(move || on_surface_tap(TapZone::Right)),
+                )
+        }))
         // The subtitle the player read, over the bottom of the picture, in the settings' look.
         .child(when(
             move || !shown_cues.with(String::is_empty),
@@ -1796,6 +2032,25 @@ fn playback(
                                 crate::tv_focus::pressed(subtitles_button);
                                 subtitles_open.set(true);
                             }).element_ref(&subtitles_button)))
+                            // Quick 2× speed boost pill for one-tap jump to 2× and back.
+                            .child((!live).then(move || {
+                                let boosted = move || (rate.get() - 2.0).abs() < 0.01;
+                                button()
+                                    .h(px(40.0))
+                                    .px_3()
+                                    .rounded_full()
+                                    .items_center()
+                                    .justify_center()
+                                    .bg(move || if boosted() { theme().primary } else { scrim() })
+                                    .text_color(move || if boosted() { theme().primary_foreground } else { theme().foreground })
+                                    .accessibility_label("Toggle 2× speed")
+                                    .transition_transform()
+                                    .duration(motion::FAST)
+                                    .active(|s| s.scale(motion::ICON_PRESS_SCALE))
+                                    .focus_visible(|s| s.bg(theme().primary).text_color(theme().primary_foreground))
+                                    .on_press(toggle_boost)
+                                    .child(text("2×").text_sm().font_weight(FontWeight::BOLD))
+                            }))
                             // Casting, from a phone, where there is a Chromecast to cast to.
                             .child(when(
                                 crate::components::can_cast,
@@ -1936,22 +2191,24 @@ fn playback(
             }
             view().gap_3().child(tracks).child(subtitle_adjustments(delay, can_sync.clone())).into_element()
         }))
-        .child(options_sheet(options_open, stats_open, rate, aspect, item.clone(), resolved.source_id, resume.clone()))
+        .child(options_sheet(options_open, stats_open, shortcuts_open, rate, set_manual_rate, aspect, item.clone(), resolved.source_id, resume.clone()))
         .child(shortcuts_sheet(shortcuts_open))
 }
 
-/// Compact overlay listing keyboard, hardware remote, and gamepad playback shortcuts.
+/// Compact overlay listing keyboard, hardware remote, and touch playback shortcuts.
 fn shortcuts_sheet(open: Signal<bool>) -> impl IntoElement {
-    const ENTRIES: [(&str, &str); 10] = [
+    const ENTRIES: [(&str, &str); 12] = [
         ("Space / K / PlayPause", "Play or pause"),
         ("← / → / J / L / RW / FF", "Seek backward / forward"),
+        ("Double-tap Left / Right", "Seek backward / forward on touch"),
+        ("< / >", "Decrease / increase playback speed"),
+        ("Shift + → / 2× button", "Toggle 2× speed boost"),
         ("S", "Skip active intro, recap, or credits"),
         ("C / Subtitles", "Cycle subtitles"),
         ("Z", "Cycle aspect mode (Fit / Fill / Zoom)"),
         ("I / Info", "Toggle Stats for Nerds"),
         ("Ch+ / Ch- / PgUp / PgDn", "Previous / next live channel"),
-        ("M / F / N", "Mute / Fullscreen / Next episode"),
-        ("0–9", "Jump to 0%–90% of video"),
+        ("M / F / N / 0–9", "Mute / Fullscreen / Next / Jump 0–90%"),
         ("? / Esc / Stop", "Toggle shortcuts / Stop playback"),
     ];
     ui::sheet(open, "Shortcuts", move || {
@@ -2191,7 +2448,9 @@ fn volume_control(volume: Signal<f64>, muted: Signal<bool>) -> impl IntoElement 
 fn options_sheet(
     open: Signal<bool>,
     stats_open: Signal<bool>,
+    shortcuts_open: Signal<bool>,
     rate: Signal<f64>,
+    set_manual_rate: impl Fn(f64) + Copy + 'static,
     aspect: Signal<AspectMode>,
     item: Media,
     playing: uuid::Uuid,
@@ -2217,25 +2476,34 @@ fn options_sheet(
                         let label = if speed == 1.0 { "Normal".to_owned() } else { format!("{speed}×") };
                         let on = (rate.get() - speed).abs() < 0.01;
                         ui::menu_row_at(on.then_some(chosen), on.then_some(Phosphor::Check), label, false, move || {
-                            rate.set(speed);
+                            set_manual_rate(speed);
                             open.set(false);
                         })
                     })
                     .collect(),
             ))
-            .child(ui::menu_group(vec![
-                ui::menu_row(
-                    Some(Phosphor::CornersOut),
-                    move || SharedString::from(format!("Aspect: {}", aspect.get().label())),
-                    false,
-                    move || aspect.update(|mode| *mode = mode.next()),
-                ),
-                ui::switch_row(
-                    "Stats for Nerds",
-                    move || stats_open.get(),
-                    move |on| stats_open.set(on),
-                ),
-            ]))
+            .child(ui::menu_group({
+                let mut rows = vec![
+                    ui::menu_row(
+                        Some(Phosphor::CornersOut),
+                        move || SharedString::from(format!("Aspect: {}", aspect.get().label())),
+                        false,
+                        move || aspect.update(|mode| *mode = mode.next()),
+                    ),
+                    ui::switch_row(
+                        "Stats for Nerds",
+                        move || stats_open.get(),
+                        move |on| stats_open.set(on),
+                    ),
+                ];
+                if has_keyboard() {
+                    rows.push(ui::menu_row(Some(Phosphor::Keyboard), "Keyboard shortcuts", true, move || {
+                        open.set(false);
+                        shortcuts_open.set(true);
+                    }));
+                }
+                rows
+            }))
             .child(dynamic(move || {
                 let list = versions.get().unwrap_or_default();
                 if list.len() < 2 {
@@ -2715,5 +2983,46 @@ mod tests {
         assert_eq!(map_media_key("?", false), Some(MediaKeyAction::ShowShortcuts));
         assert_eq!(map_media_key("?", true), Some(MediaKeyAction::ShowShortcuts));
         assert_eq!(map_media_key("UnknownKey", false), None);
+    }
+
+    #[test]
+    fn double_tap_seek_chains_resets_and_ignores_center() {
+        let mut dt = DoubleTapSeek::new();
+
+        // First left tap arms the window but does not seek.
+        assert_eq!(dt.on_tap(TapZone::Left, 100.0), None);
+        // Second and third left taps within 320ms accumulate -1, -2, -3.
+        assert_eq!(dt.on_tap(TapZone::Left, 300.0), Some(-1));
+        assert_eq!(dt.on_tap(TapZone::Left, 500.0), Some(-2));
+        assert_eq!(dt.on_tap(TapZone::Left, 820.0), Some(-3));
+
+        // Window expiry resets chain.
+        assert_eq!(dt.on_tap(TapZone::Left, 1200.0), None);
+        assert_eq!(dt.on_tap(TapZone::Left, 1400.0), Some(-1));
+
+        // Switching zones resets cleanly.
+        assert_eq!(dt.on_tap(TapZone::Right, 1500.0), None);
+        assert_eq!(dt.on_tap(TapZone::Right, 1700.0), Some(1));
+        assert_eq!(dt.on_tap(TapZone::Right, 1900.0), Some(2));
+
+        // Center tap always returns None and clears state.
+        assert_eq!(dt.on_tap(TapZone::Center, 1950.0), None);
+        assert_eq!(dt.on_tap(TapZone::Right, 2000.0), None);
+    }
+
+    #[test]
+    fn speed_step_and_quick_boost_round_trip() {
+        assert_eq!(step_speed(1.0, 1), 1.25);
+        assert_eq!(step_speed(1.0, -1), 0.75);
+        assert_eq!(step_speed(2.0, 1), 2.0);
+        assert_eq!(step_speed(0.5, -1), 0.5);
+
+        let mut prev = None;
+        assert_eq!(toggle_quick_boost(1.25, &mut prev), 2.0);
+        assert_eq!(prev, Some(1.25));
+        assert_eq!(toggle_quick_boost(2.0, &mut prev), 1.25);
+        assert_eq!(prev, None);
+        // If already at 2.0 with no prior saved rate, falls back to 1.0.
+        assert_eq!(toggle_quick_boost(2.0, &mut prev), 1.0);
     }
 }

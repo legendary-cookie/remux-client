@@ -79,6 +79,95 @@ fn header_text(text: &str) -> String {
         .collect()
 }
 
+/// A streaming watch provider returned by Remux (`GET /remux/watch-providers`) or derived from
+/// `provider:<Name>` item tags.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WatchProvider {
+    pub id: i64,
+    pub name: String,
+    pub logo_path: Option<String>,
+    pub color: Option<String>,
+}
+
+/// Formats a provider display name as the Remux `media_tags` tag used by `GetItemsQuery.tags`.
+pub fn provider_tag(name: &str) -> String {
+    format!("provider:{}", name.trim())
+}
+
+/// Combines `/remux/watch-providers` metadata with library `provider:*` tags from `/Items/Filters2`
+/// so Discover prioritizes streaming services actually present in the library and degrades
+/// gracefully for non-admin sessions or non-Remux servers.
+pub fn merge_watch_providers(
+    api_items: Vec<sdks::WatchProviderItem>,
+    filter_tags: Vec<String>,
+) -> Vec<WatchProvider> {
+    const MAX_FALLBACK_PROVIDERS: usize = 24;
+    let mut library_names: Vec<String> = Vec::new();
+    let mut library_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for tag in filter_tags {
+        if let Some(rest) = tag
+            .get(..9)
+            .filter(|prefix| prefix.eq_ignore_ascii_case("provider:"))
+            .map(|_| &tag[9..])
+        {
+            let trimmed = rest.trim();
+            if !trimmed.is_empty() && library_keys.insert(trimmed.to_ascii_lowercase()) {
+                library_names.push(trimmed.to_owned());
+            }
+        }
+    }
+
+    if !api_items.is_empty() && !library_names.is_empty() {
+        let mut matched = Vec::new();
+        let mut matched_keys = std::collections::HashSet::new();
+        for item in api_items {
+            let key = item.provider_name.trim().to_ascii_lowercase();
+            if library_keys.contains(&key) && matched_keys.insert(key) {
+                matched.push(WatchProvider {
+                    id: item.provider_id,
+                    name: item.provider_name,
+                    logo_path: item.logo_path,
+                    color: item.color,
+                });
+            }
+        }
+        for name in library_names {
+            if matched_keys.insert(name.to_ascii_lowercase()) {
+                matched.push(WatchProvider {
+                    id: 0,
+                    name,
+                    logo_path: None,
+                    color: None,
+                });
+            }
+        }
+        return matched;
+    }
+
+    if !api_items.is_empty() {
+        return api_items
+            .into_iter()
+            .take(MAX_FALLBACK_PROVIDERS)
+            .map(|item| WatchProvider {
+                id: item.provider_id,
+                name: item.provider_name,
+                logo_path: item.logo_path,
+                color: item.color,
+            })
+            .collect();
+    }
+
+    library_names
+        .into_iter()
+        .map(|name| WatchProvider {
+            id: 0,
+            name,
+            logo_path: None,
+            color: None,
+        })
+        .collect()
+}
+
 /// Whether the request never got an answer from the server (as opposed to being refused).
 fn is_unreachable(err: &anyhow::Error) -> bool {
     matches!(err.downcast_ref::<sdks::ApiError>(), Some(sdks::ApiError::Unreachable(_)))
@@ -685,6 +774,32 @@ impl JellyfinServer {
             .collect())
     }
 
+    /// Streaming watch providers from `GET /remux/watch-providers` intersected with library
+    /// `provider:*` tags. Returns an empty list gracefully on Jellyfin or 404/403 responses.
+    pub async fn watch_providers(&self) -> Result<Vec<WatchProvider>> {
+        let api_items = match self.client.execute(sdks::GetWatchProviders).await {
+            Ok(items) => items,
+            Err(sdks::ApiError::Http { status: 401 | 403 | 404 | 405, .. })
+            | Err(sdks::ApiError::Unauthorized) => Vec::new(),
+            Err(error) => {
+                debug!("watch_providers unavailable: {error}");
+                Vec::new()
+            }
+        };
+        let filter_tags = self
+            .client
+            .execute(sdks::GetItemsFilters(sdks::ItemsFiltersQuery {
+                include_item_types: Some(vec![sdks::MediaType::Series, sdks::MediaType::Movie]),
+                user_id: Some(self.user_id),
+                ..Default::default()
+            }))
+            .await
+            .ok()
+            .and_then(|res| res.tags)
+            .unwrap_or_default();
+        Ok(merge_watch_providers(api_items, filter_tags))
+    }
+
     /// An item with everything its detail page shows, which lists leave out: the cast and crew
     /// can be over a hundred people.
     pub async fn media_details(&self, id: Uuid) -> Result<Option<Media>> {
@@ -985,6 +1100,7 @@ impl JellyfinServer {
                 limit: Some(q.limit),
                 start_index: Some(q.offset),
                 genres: (!q.genres.is_empty()).then(|| q.genres.clone()),
+                tags: (!q.tags.is_empty()).then(|| q.tags.clone()),
                 search_term: q.search_query.clone(),
                 filters: (!filters.is_empty()).then_some(filters),
                 person_ids: q.person.map(|id| vec![id.to_string()]),
@@ -1445,5 +1561,65 @@ mod tests {
         ];
         assert_eq!(active_lyric_index(&plain, 5_000.0), None);
         assert_eq!(active_lyric_index(&[], 5_000.0), None);
+    }
+
+    #[test]
+    fn merge_watch_providers_intersects_and_falls_back_cleanly() {
+        assert_eq!(provider_tag("Netflix"), "provider:Netflix");
+        assert_eq!(provider_tag(" Apple TV+ "), "provider:Apple TV+");
+
+        let api = vec![
+            sdks::WatchProviderItem {
+                provider_id: 8,
+                provider_name: "Netflix".into(),
+                logo_path: Some("/netflix.png".into()),
+                color: Some("#E50914".into()),
+            },
+            sdks::WatchProviderItem {
+                provider_id: 337,
+                provider_name: "Disney+".into(),
+                logo_path: Some("/disney.png".into()),
+                color: None,
+            },
+        ];
+        let tags = vec![
+            "other-tag".into(),
+            "provider:Netflix".into(),
+            "PROVIDER:Apple TV+".into(),
+        ];
+
+        // Intersects API metadata with library provider tags and appends extra tag-only providers.
+        let merged = merge_watch_providers(api.clone(), tags.clone());
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].id, 8);
+        assert_eq!(merged[0].name, "Netflix");
+        assert_eq!(merged[0].color.as_deref(), Some("#E50914"));
+        assert_eq!(merged[1].id, 0);
+        assert_eq!(merged[1].name, "Apple TV+");
+
+        // Non-admin / 403 fallback: derives providers strictly from `provider:*` tags.
+        let tag_only = merge_watch_providers(vec![], tags);
+        assert_eq!(tag_only.len(), 2);
+        assert_eq!(tag_only[0].name, "Netflix");
+        assert_eq!(tag_only[1].name, "Apple TV+");
+
+        // API-only when library has no provider tags yet.
+        let api_only = merge_watch_providers(api, vec![]);
+        assert_eq!(api_only.len(), 2);
+        assert_eq!(api_only[1].id, 337);
+
+        // Neither present -> empty.
+        assert!(merge_watch_providers(vec![], vec![]).is_empty());
+
+        // Multibyte Unicode tags whose UTF-8 boundaries cross byte index 9 must never panic.
+        let unicode_tags = vec![
+            "日本語テスト映画".into(),
+            "кириллица".into(),
+            "🎬🎬🎬アニメ".into(),
+            "pRoViDeR:MUBI".into(),
+        ];
+        let unicode_merged = merge_watch_providers(vec![], unicode_tags);
+        assert_eq!(unicode_merged.len(), 1);
+        assert_eq!(unicode_merged[0].name, "MUBI");
     }
 }

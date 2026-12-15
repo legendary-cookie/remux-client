@@ -251,27 +251,22 @@ fn back_swipe() -> PanActivation {
 }
 
 fn sized(size: Size, open: Signal<bool>, label: SharedString, title: Title, back: Option<Back>, first: Option<ElementRef>, body: Body) -> AnyElement {
-    let was_open = stored(false);
+    let entry = stored(None::<u64>);
     effect(move || {
         let is_open = open.get();
-        let prev = was_open.with(|prev| {
-            let old = *prev;
-            *prev = is_open;
-            old
-        });
-        if is_open && !prev {
-            crate::tv_focus::push_sheet_return(None);
-        } else if !is_open && prev {
-            crate::tv_focus::pop_sheet_return();
+        let existing = entry.with(|slot| *slot);
+        if is_open && existing.is_none() {
+            let id = crate::tv_focus::push_sheet_return(None);
+            entry.with(|slot| *slot = Some(id));
+        } else if !is_open
+            && let Some(id) = entry.with(Option::take)
+        {
+            crate::tv_focus::remove_sheet_return(id);
         }
     });
     cleanup(move || {
-        if was_open.with(|prev| {
-            let old = *prev;
-            *prev = false;
-            old
-        }) {
-            crate::tv_focus::pop_sheet_return();
+        if let Some(id) = entry.with(Option::take) {
+            crate::tv_focus::remove_sheet_return(id);
         }
     });
     if is_tv() {

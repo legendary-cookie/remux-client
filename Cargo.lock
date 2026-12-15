@@ -3219,6 +3219,7 @@ dependencies = [
  "serde_urlencoded",
  "strum 0.26.3",
  "strum_macros 0.26.4",
+ "tungstenite",
  "url",
  "uuid",
  "wasm-bindgen",
@@ -6357,10 +6358,12 @@ dependencies = [
  "log",
  "rand 0.9.5",
  "rustls",
+ "rustls-native-certs",
  "rustls-pki-types",
  "sha1 0.10.7",
  "thiserror 2.0.21",
  "utf-8",
+ "webpki-roots 0.26.11",
 ]
 
 [[package]]

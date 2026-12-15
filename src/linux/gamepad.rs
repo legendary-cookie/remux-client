@@ -45,26 +45,21 @@ const XK_RIGHT: c_ulong = 0xff53;
 const XK_DOWN: c_ulong = 0xff54;
 const XK_RETURN: c_ulong = 0xff0d;
 const XK_ESCAPE: c_ulong = 0xff1b;
-const XK_C: c_ulong = 0x0063;
-const XK_I: c_ulong = 0x0069;
-const XK_J: c_ulong = 0x006a;
-const XK_K: c_ulong = 0x006b;
-const XK_L: c_ulong = 0x006c;
-const XF86_AUDIO_PLAY: c_ulong = 0x1008_ff14;
-const XF86_AUDIO_REWIND: c_ulong = 0x1008_ff3e;
-const XF86_AUDIO_FORWARD: c_ulong = 0x1008_ff97;
 
-/// Maps a gamepad button press to candidate X11 keysyms (tried in order until one has a keycode).
-/// Media-only buttons only fire while the video player is open so they never type into inputs.
-fn map_button(code: u16, player_open: bool) -> Option<&'static [c_ulong]> {
+use crate::pages::player::MediaKeyAction;
+
+/// Maps gamepad media buttons to internal player [`MediaKeyAction`]s dispatched directly inside
+/// the app (never injected via XTest) so Alt-Tabbed windows cannot receive stray keystrokes.
+fn map_media_button(code: u16, player_open: bool) -> Option<MediaKeyAction> {
+    if !player_open {
+        return None;
+    }
     match code {
-        BTN_SOUTH => Some(&[XK_RETURN]),
-        BTN_EAST => Some(&[XK_ESCAPE]),
-        BTN_NORTH | BTN_START if player_open => Some(&[XF86_AUDIO_PLAY, XK_K]),
-        BTN_TL if player_open => Some(&[XF86_AUDIO_REWIND, XK_J]),
-        BTN_TR if player_open => Some(&[XF86_AUDIO_FORWARD, XK_L]),
-        BTN_WEST if player_open => Some(&[XK_C]),
-        BTN_SELECT if player_open => Some(&[XK_I]),
+        BTN_NORTH | BTN_START => Some(MediaKeyAction::TogglePlay),
+        BTN_TL => Some(MediaKeyAction::SeekBack),
+        BTN_TR => Some(MediaKeyAction::SeekForward),
+        BTN_WEST => Some(MediaKeyAction::ToggleSubtitles),
+        BTN_SELECT => Some(MediaKeyAction::ToggleStats),
         _ => None,
     }
 }
@@ -99,25 +94,16 @@ impl Keys {
         }
     }
 
-    fn tap(&self, keysym: c_ulong) -> bool {
+    fn tap(&self, keysym: c_ulong) {
         // SAFETY: the display is open (`open`), and only this thread uses it.
         unsafe {
             let code = (self.keycode)(self.display, keysym);
             if code == 0 {
-                return false;
+                return;
             }
             (self.fake)(self.display, code as u32, 1, 0);
             (self.fake)(self.display, code as u32, 0, 0);
             (self.flush)(self.display);
-            true
-        }
-    }
-
-    fn tap_any(&self, keysyms: &[c_ulong]) {
-        for &keysym in keysyms {
-            if self.tap(keysym) {
-                return;
-            }
         }
     }
 }
@@ -261,9 +247,11 @@ fn read(pad: &Pad, keys: &Keys) {
         let code = u16::from_ne_bytes([event[18], event[19]]);
         let value = i32::from_ne_bytes([event[20], event[21], event[22], event[23]]);
         match (kind, code) {
-            (EV_KEY, code) if value == 1 && map_button(code, crate::pages::player::is_open_atomic()).is_some() => {
-                if let Some(keysyms) = map_button(code, crate::pages::player::is_open_atomic()) {
-                    keys.tap_any(keysyms);
+            (EV_KEY, BTN_SOUTH) if value == 1 => keys.tap(XK_RETURN),
+            (EV_KEY, BTN_EAST) if value == 1 => keys.tap(XK_ESCAPE),
+            (EV_KEY, code) if value == 1 && map_media_button(code, crate::pages::player::is_open_atomic()).is_some() => {
+                if let Some(action) = map_media_button(code, crate::pages::player::is_open_atomic()) {
+                    crate::pages::player::push_gamepad_action(action);
                 }
             }
             (EV_KEY, BTN_DPAD_UP) => hat_y = if value == 1 { -1 } else { 0 },
@@ -318,19 +306,18 @@ mod tests {
 
     #[test]
     fn gamepad_media_buttons_gate_on_player_open() {
-        assert_eq!(map_button(BTN_SOUTH, false), Some(&[XK_RETURN][..]));
-        assert_eq!(map_button(BTN_EAST, false), Some(&[XK_ESCAPE][..]));
-        assert_eq!(map_button(BTN_NORTH, false), None);
-        assert_eq!(map_button(BTN_TL, false), None);
-        assert_eq!(map_button(BTN_TR, false), None);
-        assert_eq!(map_button(BTN_WEST, false), None);
-        assert_eq!(map_button(BTN_SELECT, false), None);
+        assert_eq!(map_media_button(BTN_NORTH, false), None);
+        assert_eq!(map_media_button(BTN_START, false), None);
+        assert_eq!(map_media_button(BTN_TL, false), None);
+        assert_eq!(map_media_button(BTN_TR, false), None);
+        assert_eq!(map_media_button(BTN_WEST, false), None);
+        assert_eq!(map_media_button(BTN_SELECT, false), None);
 
-        assert_eq!(map_button(BTN_NORTH, true), Some(&[XF86_AUDIO_PLAY, XK_K][..]));
-        assert_eq!(map_button(BTN_START, true), Some(&[XF86_AUDIO_PLAY, XK_K][..]));
-        assert_eq!(map_button(BTN_TL, true), Some(&[XF86_AUDIO_REWIND, XK_J][..]));
-        assert_eq!(map_button(BTN_TR, true), Some(&[XF86_AUDIO_FORWARD, XK_L][..]));
-        assert_eq!(map_button(BTN_WEST, true), Some(&[XK_C][..]));
-        assert_eq!(map_button(BTN_SELECT, true), Some(&[XK_I][..]));
+        assert_eq!(map_media_button(BTN_NORTH, true), Some(MediaKeyAction::TogglePlay));
+        assert_eq!(map_media_button(BTN_START, true), Some(MediaKeyAction::TogglePlay));
+        assert_eq!(map_media_button(BTN_TL, true), Some(MediaKeyAction::SeekBack));
+        assert_eq!(map_media_button(BTN_TR, true), Some(MediaKeyAction::SeekForward));
+        assert_eq!(map_media_button(BTN_WEST, true), Some(MediaKeyAction::ToggleSubtitles));
+        assert_eq!(map_media_button(BTN_SELECT, true), Some(MediaKeyAction::ToggleStats));
     }
 }

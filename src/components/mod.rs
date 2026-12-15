@@ -20,6 +20,6 @@ pub use media_row::{media_row, row_skeletons, RowsViewport};
 pub use music_player::{music_host, play_buttons};
 pub use page_header::page_header;
 pub use play_choice::{cast_part, can_cast, choose_version, open_cast_sheet, play_choice_host, play_with_choice, download_with_choice};
-pub use screensaver::{note_activity, register_backdrops, screensaver_host, ScreensaverItem};
+pub use screensaver::{clear_backdrops, note_activity, register_backdrops, screensaver_host, ScreensaverItem};
 pub use settings::{open_settings, settings_host};
 pub use subtitle_text::{subtitle_bottom, subtitle_text};

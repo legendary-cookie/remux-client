@@ -23,6 +23,7 @@ enum Page {
     Playback,
     AutoSkip,
     MaxBitrate,
+    SeekStep,
     CustomHeaders,
     Languages,
     SubtitleMode,
@@ -49,6 +50,7 @@ impl Page {
             Page::Playback => "Playback",
             Page::AutoSkip => "Auto-skip segments",
             Page::MaxBitrate => "Max bitrate",
+            Page::SeekStep => "Seek step",
             Page::CustomHeaders => "Custom HTTP headers",
             Page::Languages => "Audio & subtitles",
             Page::SubtitleMode => "Subtitles",
@@ -131,6 +133,7 @@ fn page_of(page: Page) -> AnyElement {
             Page::Playback => playback_page().into_element(),
             Page::AutoSkip => auto_skip_page().into_element(),
             Page::MaxBitrate => max_bitrate_page().into_element(),
+            Page::SeekStep => seek_step_page().into_element(),
             Page::CustomHeaders => custom_headers_page().into_element(),
             Page::Languages => languages_page().into_element(),
             Page::SubtitleMode => subtitle_mode_page().into_element(),
@@ -465,6 +468,7 @@ fn playback_page() -> impl IntoElement {
             ui::menu_group(vec![
                 ui::menu_row(None, format!("Auto-skip segments: {}", auto_skip_summary(&settings)), true, || go(Page::AutoSkip)),
                 ui::menu_row(None, format!("Max bitrate: {}", max_bitrate_label(settings.max_bitrate_mbps)), true, || go(Page::MaxBitrate)),
+                ui::menu_row(None, format!("Seek step: {} s", settings.seek_step_secs), true, || go(Page::SeekStep)),
             ])
             .into_element()
         }))
@@ -597,6 +601,27 @@ fn max_bitrate_page() -> impl IntoElement {
             .into_element()
         }))
         .child(ui::menu_note("Caps the maximum streaming bitrate requested from the server. Auto allows up to 120 Mbps for full-quality Direct Play."))
+}
+
+fn seek_step_page() -> impl IntoElement {
+    const OPTIONS: [u32; 4] = [5, 10, 15, 30];
+    view()
+        .gap_3()
+        .child(dynamic(|| {
+            let current = crate::settings::settings().seek_step_secs;
+            ui::menu_group(
+                OPTIONS
+                    .into_iter()
+                    .map(|secs| {
+                        ui::menu_choice_checked(format!("{secs} seconds"), None, secs == current, move || {
+                            crate::settings::update(|settings| settings.seek_step_secs = secs);
+                        })
+                    })
+                    .collect(),
+            )
+            .into_element()
+        }))
+        .child(ui::menu_note("How far left/right keys, rewind/fast-forward, and double-tap seek jump backward or forward."))
 }
 
 fn custom_headers_page() -> impl IntoElement {

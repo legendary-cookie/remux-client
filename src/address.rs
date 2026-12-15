@@ -8,15 +8,16 @@
 //! in the app goes back in the browser's history, so that it stays as the pages are. The
 //! browser's back and forward (and an address typed) come back as the address to show.
 
+use nsh_core::element::app_url;
+#[cfg(not(target_arch = "wasm32"))]
+use nsh_core::element::next_url_scheme_open;
 #[cfg(target_arch = "wasm32")]
-use nsh_core::element::{app_url, next_app_url_change, set_app_url_with};
-#[cfg(target_arch = "wasm32")]
+use nsh_core::element::{next_app_url_change, set_app_url_with};
 use nsh_core::prelude::*;
 #[cfg(target_arch = "wasm32")]
 use nsh_core::url_scheme::HistoryBehavior;
 
 use crate::media::MediaType;
-#[cfg(target_arch = "wasm32")]
 use crate::nav;
 use crate::nav::{Place, Route};
 
@@ -142,6 +143,138 @@ fn follow(address: String) {
 fn go_back(steps: i32) {
     if let Some(history) = web_sys::window().and_then(|window| window.history().ok()) {
         let _ = history.go_with_delta(steps);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// Listens for incoming `remux://` OS deep links (launch link + subsequent URL-scheme opens)
+/// and navigates to the parsed place/route stack.
+pub fn start_deep_links() {
+    let owner = Owner::current();
+    spawn(async move {
+        if let Some(initial) = app_url().await
+            && owner.is_live()
+            && let Some((place, routes)) = parse_deep_link(&initial)
+        {
+            nav::show(place, routes);
+        }
+        loop {
+            let uri = next_url_scheme_open().await;
+            if !owner.is_live() {
+                break;
+            }
+            if let Some((place, routes)) = parse_deep_link(&uri) {
+                nav::show(place, routes);
+            }
+        }
+    });
+}
+
+/// Strictly percent-decodes a single raw URI path segment, rejecting malformed `%` escapes,
+/// control characters, slashes, or backslashes.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+fn decode_segment_strict(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at] == b'%' {
+            if at + 2 >= bytes.len() {
+                return None;
+            }
+            let hex = raw.get(at + 1..at + 3)?;
+            if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            let byte = u8::from_str_radix(hex, 16).ok()?;
+            out.push(byte);
+            at += 3;
+        } else {
+            out.push(bytes[at]);
+            at += 1;
+        }
+    }
+    let decoded = String::from_utf8(out).ok()?;
+    if decoded.is_empty()
+        || decoded == "."
+        || decoded == ".."
+        || decoded.contains('/')
+        || decoded.contains('\\')
+        || decoded.bytes().any(|b| b.is_ascii_control())
+    {
+        return None;
+    }
+    Some(decoded)
+}
+
+/// Strictly parses a `remux://` OS deep link into a `(Place, Vec<Route>)`.
+/// Parses raw path segments BEFORE any URL dot-normalization, percent-decoding each segment once
+/// and rejecting non-`remux` schemes, empty hosts, credentials/ports, path traversal (`..` / `%2e%2e`),
+/// encoded slashes (`%2f`), and malformed UUIDs.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub fn parse_deep_link(uri: &str) -> Option<(Place, Vec<Route>)> {
+    let trimmed = uri.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('\\')
+        || trimmed.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return None;
+    }
+    let prefix = trimmed.get(..8)?;
+    if !prefix.eq_ignore_ascii_case("remux://") {
+        return None;
+    }
+    let after_scheme = &trimmed[8..];
+    // Strip optional query/fragment only after ensuring authority+path is cleanly separated.
+    let authority_and_path = after_scheme
+        .split(['?', '#'])
+        .next()
+        .unwrap_or_default();
+    let (raw_host, raw_path) = match authority_and_path.split_once('/') {
+        Some((host, path)) => (host, Some(path)),
+        None => (authority_and_path, None),
+    };
+    // Reject empty host, credentials (`@`), ports (`:`), or non-hostname characters.
+    if raw_host.is_empty()
+        || raw_host.contains('@')
+        || raw_host.contains(':')
+        || !raw_host.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return None;
+    }
+    let mut segments: Vec<String> = Vec::new();
+    if let Some(path) = raw_path {
+        let trimmed_path = path.trim_end_matches('/');
+        if !trimmed_path.is_empty() {
+            for raw_seg in trimmed_path.split('/') {
+                if raw_seg.is_empty() {
+                    return None;
+                }
+                let decoded = decode_segment_strict(raw_seg)?;
+                segments.push(decoded);
+            }
+        }
+    }
+    let seg_refs: Vec<&str> = segments.iter().map(String::as_str).collect();
+    let parse_id = |raw: &str| uuid::Uuid::parse_str(raw).ok();
+    match (raw_host.to_ascii_lowercase().as_str(), seg_refs.as_slice()) {
+        ("home", []) => Some((Place::Home, vec![])),
+        ("media", []) => Some((Place::Media, vec![])),
+        ("discover", []) => Some((Place::Discover, vec![])),
+        ("live", []) => Some((Place::LiveTv, vec![])),
+        ("live", ["channels"]) => Some((Place::LiveTv, vec![Route::LiveChannels])),
+        ("live", ["guide"]) => Some((Place::LiveTv, vec![Route::LiveGuide])),
+        ("downloads", []) => Some((Place::Media, vec![Route::Downloads])),
+        ("favorites", []) => Some((Place::Media, vec![Route::Favorites])),
+        ("playlists", []) => Some((Place::Media, vec![Route::Playlists])),
+        ("movie", [raw]) => parse_id(raw).map(|id| (Place::Home, vec![Route::MediaDetail { media_type: MediaType::Movie, id }])),
+        ("series", [raw]) => parse_id(raw).map(|id| (Place::Home, vec![Route::MediaDetail { media_type: MediaType::Series, id }])),
+        ("episode", [raw]) => parse_id(raw).map(|id| (Place::Home, vec![Route::MediaDetail { media_type: MediaType::Episode, id }])),
+        ("album", [raw]) => parse_id(raw).map(|id| (Place::Media, vec![Route::Album { id, name: String::new() }])),
+        ("artist", [raw]) => parse_id(raw).map(|id| (Place::Media, vec![Route::Artist { id, name: String::new() }])),
+        ("person", [raw]) => parse_id(raw).map(|id| (Place::Home, vec![Route::Person { id, name: String::new() }])),
+        ("playlist", [raw]) => parse_id(raw).map(|id| (Place::Media, vec![Route::Playlist { id, name: String::new() }])),
+        _ => None,
     }
 }
 
@@ -287,5 +420,82 @@ mod tests {
         assert_eq!(parse("https://x/remux/#/live/channels"), (Place::LiveTv, vec![Route::LiveChannels]));
         let home = vec![Route::Favorites];
         assert_eq!(parse(&format(Place::Home, &home)), (Place::Home, home));
+    }
+
+    #[test]
+    fn parse_deep_link_accepts_all_valid_remux_routes() {
+        let id = uuid::Uuid::new_v4();
+        let id_str = id.to_string();
+        let simple = id.simple().to_string();
+
+        assert_eq!(parse_deep_link("remux://home"), Some((Place::Home, vec![])));
+        assert_eq!(parse_deep_link("REMUX://media/"), Some((Place::Media, vec![])));
+        assert_eq!(parse_deep_link("remux://discover"), Some((Place::Discover, vec![])));
+        assert_eq!(parse_deep_link("remux://live"), Some((Place::LiveTv, vec![])));
+        assert_eq!(parse_deep_link("remux://live/channels"), Some((Place::LiveTv, vec![Route::LiveChannels])));
+        assert_eq!(parse_deep_link("remux://live/guide"), Some((Place::LiveTv, vec![Route::LiveGuide])));
+        assert_eq!(parse_deep_link("remux://downloads"), Some((Place::Media, vec![Route::Downloads])));
+        assert_eq!(parse_deep_link("remux://favorites"), Some((Place::Media, vec![Route::Favorites])));
+        assert_eq!(parse_deep_link("remux://playlists"), Some((Place::Media, vec![Route::Playlists])));
+
+        assert_eq!(
+            parse_deep_link(&format!("remux://movie/{id_str}")),
+            Some((Place::Home, vec![Route::MediaDetail { media_type: MediaType::Movie, id }]))
+        );
+        assert_eq!(
+            parse_deep_link(&format!("remux://series/{simple}")),
+            Some((Place::Home, vec![Route::MediaDetail { media_type: MediaType::Series, id }]))
+        );
+        assert_eq!(
+            parse_deep_link(&format!("remux://episode/{id_str}")),
+            Some((Place::Home, vec![Route::MediaDetail { media_type: MediaType::Episode, id }]))
+        );
+        assert_eq!(
+            parse_deep_link(&format!("remux://album/{id_str}")),
+            Some((Place::Media, vec![Route::Album { id, name: String::new() }]))
+        );
+        assert_eq!(
+            parse_deep_link(&format!("remux://artist/{id_str}")),
+            Some((Place::Media, vec![Route::Artist { id, name: String::new() }]))
+        );
+        assert_eq!(
+            parse_deep_link(&format!("remux://person/{id_str}")),
+            Some((Place::Home, vec![Route::Person { id, name: String::new() }]))
+        );
+        assert_eq!(
+            parse_deep_link(&format!("remux://playlist/{id_str}")),
+            Some((Place::Media, vec![Route::Playlist { id, name: String::new() }]))
+        );
+    }
+
+    #[test]
+    fn parse_deep_link_rejects_invalid_and_malicious_uris() {
+        let id = uuid::Uuid::new_v4();
+        assert_eq!(parse_deep_link(""), None);
+        assert_eq!(parse_deep_link("https://example.com/movie"), None);
+        assert_eq!(parse_deep_link("javascript:alert(1)"), None);
+        assert_eq!(parse_deep_link("remux:///home"), None);
+        assert_eq!(parse_deep_link("remux://movie/not-a-uuid"), None);
+        assert_eq!(parse_deep_link("remux://movie/"), None);
+        assert_eq!(parse_deep_link(&format!("remux://movie/{id}/extra")), None);
+        assert_eq!(parse_deep_link(&format!("remux://movie/../{id}")), None);
+        assert_eq!(parse_deep_link(&format!("remux://user:pass@movie/{id}")), None);
+        assert_eq!(parse_deep_link("remux://unknown/route"), None);
+        assert_eq!(parse_deep_link("remux://live/other"), None);
+
+        // Percent-encoded traversal and encoded path separators must be strictly rejected.
+        assert_eq!(parse_deep_link(&format!("remux://movie/%2e%2e/{id}")), None);
+        assert_eq!(parse_deep_link("remux://movie/%2E%2E"), None);
+        assert_eq!(parse_deep_link("remux://live/%2e"), None);
+        assert_eq!(parse_deep_link(&format!("remux://movie/{id}%2fextra")), None);
+        assert_eq!(parse_deep_link(&format!("remux://movie/{id}%5cextra")), None);
+        assert_eq!(parse_deep_link("remux://movie/%ZZ"), None);
+
+        // Percent-encoded valid UUID (e.g. hyphens as `%2D`) decodes cleanly and resolves.
+        let encoded_id = id.to_string().replace('-', "%2D");
+        assert_eq!(
+            parse_deep_link(&format!("remux://movie/{encoded_id}")),
+            Some((Place::Home, vec![Route::MediaDetail { media_type: MediaType::Movie, id }]))
+        );
     }
 }
