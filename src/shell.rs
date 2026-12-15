@@ -74,6 +74,14 @@ pub fn shell() -> impl IntoElement {
     }
     // The spinner of a pull to refresh, turned off after a while.
     crate::refresh::host();
+    // Focus restoration after page/sheet transitions works on every layout when keys drive the app.
+    tv_focus::give_back();
+    // Reset idle screensaver timer on any navigation change.
+    effect(|| {
+        let place = nav::place();
+        let _routes = nav::routes(place);
+        crate::components::note_activity();
+    });
     // Back on the first page of another place goes Home, as in Remux; on Home's it leaves the app.
     crate::back::on_back(|| {
         // A phone's pages over a place slide away (a TV's `nav_stack` takes Back itself).
@@ -89,8 +97,12 @@ pub fn shell() -> impl IntoElement {
     });
     view()
         .flex_1()
-        // Escape that reached the shell is back on Linux, where NSH does not bring it (`back`).
-        .on_key_down(crate::back::escape)
+        // Any key or tap resets the idle screensaver; Escape that reached the shell is back on Linux.
+        .on_key_down(|event: &nsh_core::keyboard::KeyEvent| {
+            crate::components::note_activity();
+            crate::back::escape(event);
+        })
+        .on_press(crate::components::note_activity)
         .children(Place::ALL.map(|place| {
             view()
                 .absolute()
@@ -146,6 +158,7 @@ pub fn shell() -> impl IntoElement {
         .child(crate::components::item_menu_host())
         .child(crate::components::play_choice_host())
         .child(crate::components::settings_host())
+        .child(crate::components::screensaver_host())
         .child(crate::pages::player::player_host())
 }
 
@@ -234,7 +247,6 @@ fn secondary_text_or(current: bool) -> AdaptiveColor {
 fn tv_menu() -> impl IntoElement {
     let target = element_ref();
     tv_focus::set_menu(target);
-    tv_focus::give_back();
     let open = signal(false);
     // Whether Back opened it (at the top of a page): Back again leaves (Home) or goes Home. Opened
     // by the remote coming to it, Back closes it, back into the page.

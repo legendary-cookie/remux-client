@@ -10,6 +10,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_seek_step() -> u32 {
+    10
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(default)]
 pub struct Settings {
@@ -50,6 +54,18 @@ pub struct Settings {
     /// Normalized `"scheme://host:port"` origin that [`Self::custom_headers`] are bound to.
     #[serde(default)]
     pub custom_headers_origin: Option<String>,
+    /// Android TV: match display refresh rate to the video's frame rate.
+    #[serde(default)]
+    pub match_frame_rate: bool,
+    /// Show the household profile picker on launch when more than one account is saved.
+    #[serde(default)]
+    pub profile_picker_on_launch: bool,
+    /// Minutes of idle time before starting the ambient screensaver (`None` = off).
+    #[serde(default)]
+    pub screensaver_minutes: Option<u32>,
+    /// Seek jump step in seconds for seek keys and controls.
+    #[serde(default = "default_seek_step")]
+    pub seek_step_secs: u32,
 }
 
 impl Default for Settings {
@@ -72,6 +88,10 @@ impl Default for Settings {
             stats_overlay: false,
             custom_headers: Vec::new(),
             custom_headers_origin: None,
+            match_frame_rate: false,
+            profile_picker_on_launch: false,
+            screensaver_minutes: None,
+            seek_step_secs: default_seek_step(),
         }
     }
 }
@@ -283,15 +303,24 @@ mod tests {
         assert!(!settings.stats_overlay);
         assert!(settings.custom_headers.is_empty());
         assert_eq!(settings.custom_headers_origin, None);
+        assert!(!settings.match_frame_rate);
+        assert!(!settings.profile_picker_on_launch);
+        assert_eq!(settings.screensaver_minutes, None);
+        assert_eq!(settings.seek_step_secs, 10);
 
         // Explicit false overrides default_true, and full round-trip preserves values.
         let mut custom = Settings::default();
         assert!(custom.auto_failover);
+        assert_eq!(custom.seek_step_secs, 10);
         custom.auto_failover = false;
         custom.auto_play_best = true;
         custom.max_bitrate_mbps = Some(40);
         custom.custom_headers = vec![("X-Custom".to_owned(), "1".to_owned())];
         custom.custom_headers_origin = Some("https://media.example:443".to_owned());
+        custom.match_frame_rate = true;
+        custom.profile_picker_on_launch = true;
+        custom.screensaver_minutes = Some(15);
+        custom.seek_step_secs = 30;
         let json = serde_json::to_string(&custom).unwrap();
         let round_tripped: Settings = serde_json::from_str(&json).unwrap();
         assert_eq!(round_tripped, custom);

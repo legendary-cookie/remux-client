@@ -101,11 +101,22 @@ fn mini_bar() -> impl IntoElement {
     let current = computed(|| music::queue().with(|queue| queue.current()));
     let playing = computed(|| music::clock().with(|clock| clock.playing));
     let progress = computed(|| music::clock().with(|clock| if clock.duration_ms > 0.0 { (clock.position_ms / clock.duration_ms).clamp(0.0, 1.0) as f32 } else { 0.0 }));
+    let bar_ref = element_ref();
+    crate::tv_focus::set_music_bar(bar_ref);
     let bar = ui::glass_surface()
         .w_full()
         .max_w(px(448.0))
         .rounded_2xl()
         .overflow_hidden()
+        .capture_keys(crate::tv_focus::capture(&["up"]))
+        .on_key_down(|event: &nsh_core::keyboard::KeyEvent| {
+            if event.key.as_ref() == "ArrowUp" {
+                let scope = crate::tv_focus::Scope::top();
+                if !scope.to_last_row() {
+                    crate::tv_focus::to_first(crate::nav::place_untracked());
+                }
+            }
+        })
         .child(
             view()
                 .flex_row()
@@ -114,6 +125,7 @@ fn mini_bar() -> impl IntoElement {
                 .p_2()
                 .child(
                     button()
+                        .element_ref(&bar_ref)
                         .flex_1()
                         .min_w(px(0.0))
                         .flex_row()

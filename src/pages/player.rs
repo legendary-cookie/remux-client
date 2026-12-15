@@ -11,7 +11,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
@@ -277,12 +277,72 @@ fn match_non_burned_subtitle_by_language(tracks: &[SubtitleTrack], lang: &str) -
         .map(|t| t.index)
 }
 
+/// Whether the player overlay is currently open (readable from any thread, e.g. Linux gamepad).
+static PLAYER_OPEN: AtomicBool = AtomicBool::new(false);
+
+/// Whether the video player is currently open (tracked where read).
+pub fn is_open() -> bool {
+    global::<Playing>().with(|playing| playing.0.is_some())
+}
+
+/// Whether the video player is currently open (untracked, UI thread).
+pub fn is_open_untracked() -> bool {
+    global::<Playing>().with_untracked(|playing| playing.0.is_some())
+}
+
+/// Whether the video player is currently open (thread-safe atomic flag).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn is_open_atomic() -> bool {
+    PLAYER_OPEN.load(Ordering::Relaxed)
+}
+
+/// Hardware remote media keys, keyboard shortcuts, and live TV channel keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaKeyAction {
+    TogglePlay,
+    Play,
+    Pause,
+    SeekBack,
+    SeekForward,
+    Stop,
+    ChannelUp,
+    ChannelDown,
+    ToggleSubtitles,
+    ToggleStats,
+    CycleAspect,
+    SkipSegment,
+    ShowShortcuts,
+}
+
+/// Maps hardware remote media keys and cross-platform playback keys to actions.
+pub fn map_media_key(key: &str, live: bool) -> Option<MediaKeyAction> {
+    match key {
+        "MediaPlayPause" | "PlayPause" => Some(MediaKeyAction::TogglePlay),
+        "MediaPlay" | "Play" => Some(MediaKeyAction::Play),
+        "MediaPause" | "Pause" => Some(MediaKeyAction::Pause),
+        "MediaRewind" | "Rewind" => (!live).then_some(MediaKeyAction::SeekBack),
+        "MediaFastForward" | "FastForward" => (!live).then_some(MediaKeyAction::SeekForward),
+        "MediaStop" | "Stop" => Some(MediaKeyAction::Stop),
+        "ChannelUp" => live.then_some(MediaKeyAction::ChannelUp),
+        "PageUp" if live => Some(MediaKeyAction::ChannelUp),
+        "ChannelDown" => live.then_some(MediaKeyAction::ChannelDown),
+        "PageDown" if live => Some(MediaKeyAction::ChannelDown),
+        "ClosedCaptionToggle" | "Subtitles" | "c" | "C" => Some(MediaKeyAction::ToggleSubtitles),
+        "Info" | "i" | "I" => Some(MediaKeyAction::ToggleStats),
+        "z" | "Z" => Some(MediaKeyAction::CycleAspect),
+        "s" | "S" => (!live).then_some(MediaKeyAction::SkipSegment),
+        "?" => Some(MediaKeyAction::ShowShortcuts),
+        _ => None,
+    }
+}
+
 fn start_internal(mut request: Request) {
     invalidate_playback_intent();
     request.attempt_id = next_attempt_id();
     // Music and video do not play together.
     crate::music::pause();
     crate::tv_focus::played();
+    PLAYER_OPEN.store(true, Ordering::Relaxed);
     global::<Playing>().set(Playing(Some(request)));
 }
 
@@ -333,6 +393,7 @@ pub fn play_source_with_queue(media: Media, source: MediaSource, queue: Vec<Medi
 pub fn close() {
     invalidate_playback_intent();
     cancel_failover();
+    PLAYER_OPEN.store(false, Ordering::Relaxed);
     if global::<Playing>().with_untracked(|playing| playing.0.is_some()) {
         global::<Playing>().set(Playing(None));
     }
@@ -341,6 +402,7 @@ pub fn close() {
 fn stop() {
     invalidate_playback_intent();
     cancel_failover();
+    PLAYER_OPEN.store(false, Ordering::Relaxed);
     global::<Playing>().set(Playing(None));
     // The remote goes back to where playing started: the play button of the page over the
     // place, or of the place's first page (`Scope::top` is the page made last: on Home that is
@@ -756,6 +818,7 @@ fn playback(
     let audio_open = signal(false);
     let (audio_chosen, subtitle_chosen) = (element_ref(), element_ref());
     let options_open = signal(false);
+    let shortcuts_open = signal(false);
     // The audio tracks, and the one that plays: the player picks one of the file it plays as it is;
     // for another, the server makes another stream, which plays on from where this one was.
     let audio_tracks: Vec<(i64, String, String)> = resolved.audio_tracks.iter().map(|track| (track.index, track.label.clone(), track.codec.clone())).collect();
@@ -1066,6 +1129,7 @@ fn playback(
     let on_state = {
         let resume = resume.clone();
         let request = request.clone();
+        let report = report.clone();
         Rc::new(move |state: &serde_json::Value| {
             let number = |key: &str| state.get(key).and_then(serde_json::Value::as_f64).unwrap_or(0.0);
             let flag = |key: &str| state.get(key).and_then(serde_json::Value::as_bool).unwrap_or(false);
@@ -1327,24 +1391,85 @@ fn playback(
         });
     }
 
-    // A keyboard's own keys (Remux's), on the web and a desktop; the arrows and OK are the
-    // remote's, on every device (below).
+    // A keyboard's own keys (Remux's), on the web and a desktop; hardware remote media keys
+    // (`map_media_key`), arrows and OK work on every device.
+    let seek_step = move || untracked(crate::settings::settings).seek_step_secs.max(1) as f64;
     let next_for_key = next;
     let subtitle_cycle = subtitle_tracks.iter().filter(|(_, _, burned)| !burned).map(|(index, _, _)| *index).collect::<Vec<_>>();
+    let handle_media_action = {
+        let toggle = toggle.clone();
+        let report = report.clone();
+        let subtitle_cycle = subtitle_cycle.clone();
+        move |action: MediaKeyAction| {
+            match action {
+                MediaKeyAction::TogglePlay => toggle(),
+                MediaKeyAction::Play => {
+                    if paused.get_untracked() {
+                        paused.set(false);
+                        report(Stage::Progress);
+                    }
+                    show_controls();
+                }
+                MediaKeyAction::Pause => {
+                    if !paused.get_untracked() {
+                        paused.set(true);
+                        report(Stage::Progress);
+                    }
+                    show_controls();
+                }
+                MediaKeyAction::SeekBack => seek_by(-seek_step()),
+                MediaKeyAction::SeekForward => seek_by(seek_step()),
+                MediaKeyAction::Stop => stop(),
+                MediaKeyAction::ChannelUp => {
+                    zap(1);
+                    show_controls();
+                }
+                MediaKeyAction::ChannelDown => {
+                    zap(-1);
+                    show_controls();
+                }
+                MediaKeyAction::ToggleSubtitles => {
+                    let now = subtitle.get_untracked();
+                    let at = now.and_then(|index| subtitle_cycle.iter().position(|other| *other == index));
+                    let then = match at {
+                        None => subtitle_cycle.first().copied(),
+                        Some(at) => subtitle_cycle.get(at + 1).copied(),
+                    };
+                    subtitle.set(then);
+                    show_controls();
+                }
+                MediaKeyAction::ToggleStats => {
+                    stats_open.update(|open| *open = !*open);
+                    show_controls();
+                }
+                MediaKeyAction::CycleAspect => {
+                    let next = aspect.get_untracked().next();
+                    aspect.set(next);
+                    show_toast(format!("Aspect: {}", next.label()));
+                    show_controls();
+                }
+                MediaKeyAction::SkipSegment => {
+                    if let Some((kind, end)) = skippable.get_untracked() {
+                        seek_to(end);
+                        position.set(end / 1000.0);
+                        on_corner.set(false);
+                        show_toast(skipped_toast_label(kind).to_owned());
+                    }
+                }
+                MediaKeyAction::ShowShortcuts => {
+                    shortcuts_open.update(|open| *open = !*open);
+                }
+            }
+        }
+    };
     let web_key = {
         let toggle = toggle.clone();
         move |key: &str| -> bool {
             match key {
                 " " | "k" | "K" => toggle(),
-                "j" | "J" => seek_by(-10.0),
-                "l" | "L" => seek_by(10.0),
+                "j" | "J" => seek_by(-seek_step()),
+                "l" | "L" => seek_by(seek_step()),
                 "m" | "M" => muted.update(|muted| *muted = !*muted),
-                "i" | "I" => stats_open.update(|open| *open = !*open),
-                "z" | "Z" => {
-                    let next = aspect.get_untracked().next();
-                    aspect.set(next);
-                    show_toast(format!("Aspect: {}", next.label()));
-                }
                 "n" | "N" => {
                     if let Some(episode) = untracked(|| next_for_key.get()).flatten() {
                         play(episode);
@@ -1356,23 +1481,11 @@ fn playback(
                     stop();
                     return true;
                 }
-                "PageUp" if live => zap(1),
-                "PageDown" if live => zap(-1),
                 "f" | "F" => {
                     toggle_fullscreen();
                     // The window changes its size, and the player its focus: the keys come back
                     // to it.
                     set_timeout(Duration::from_millis(500), move || root.focus());
-                }
-                // The subtitles in turn, then none.
-                "c" | "C" => {
-                    let now = subtitle.get_untracked();
-                    let at = now.and_then(|index| subtitle_cycle.iter().position(|other| *other == index));
-                    let then = match at {
-                        None => subtitle_cycle.first().copied(),
-                        Some(at) => subtitle_cycle.get(at + 1).copied(),
-                    };
-                    subtitle.set(then);
                 }
                 digit if !live && digit.len() == 1 && digit.chars().all(|c| c.is_ascii_digit()) => {
                     let tenth: f64 = digit.parse().unwrap_or(0.0);
@@ -1404,24 +1517,34 @@ fn playback(
             let toggle = toggle.clone();
             let request = request.clone();
             let web_key = web_key.clone();
+            let handle_media_action = handle_media_action.clone();
             move |v| {
                 // The rows of the controls, for the remote: what is in each, and what OK does there.
                 type Action = Rc<dyn Fn()>;
                 let mut top: Vec<(ElementRef, Action)> = vec![(close_button, Rc::new(stop))];
                 if has_audio_choice {
-                    top.push((audio_button, Rc::new(move || audio_open.set(true))));
+                    top.push((audio_button, Rc::new(move || {
+                        crate::tv_focus::pressed(audio_button);
+                        audio_open.set(true);
+                    })));
                 }
                 if has_subtitles {
-                    top.push((subtitles_button, Rc::new(move || subtitles_open.set(true))));
+                    top.push((subtitles_button, Rc::new(move || {
+                        crate::tv_focus::pressed(subtitles_button);
+                        subtitles_open.set(true);
+                    })));
                 }
-                top.push((options_button, Rc::new(move || options_open.set(true))));
+                top.push((options_button, Rc::new(move || {
+                    crate::tv_focus::pressed(options_button);
+                    options_open.set(true);
+                })));
                 let middle: Vec<(ElementRef, Action)> = vec![
-                    (back_button, Rc::new(move || if live { zap(-1) } else { seek_by(-10.0) })),
+                    (back_button, Rc::new(move || if live { zap(-1) } else { seek_by(-seek_step()) })),
                     (play_button, Rc::new({
                         let toggle = toggle.clone();
                         move || toggle()
                     })),
-                    (forward_button, Rc::new(move || if live { zap(1) } else { seek_by(10.0) })),
+                    (forward_button, Rc::new(move || if live { zap(1) } else { seek_by(seek_step()) })),
                 ];
                 let rows = Rc::new([top, middle]);
                 let corner_press = {
@@ -1457,10 +1580,18 @@ fn playback(
                 v.capture_keys(crate::tv_focus::capture(&["left", "right", "up", "down", "enter", "escape"]))
                 .on_key_down(move |event: &KeyEvent| {
                     let key = event.key.as_ref();
-                    // Escape closes the player (taken here: on Linux the shell would take it as
-                    // back too, `back::escape`).
+                    // Escape closes the shortcuts overlay if open, else closes the player.
                     if key == "Escape" {
-                        stop();
+                        if shortcuts_open.get_untracked() {
+                            shortcuts_open.set(false);
+                        } else {
+                            stop();
+                        }
+                        return;
+                    }
+                    // Hardware remote media keys & cross-platform playback shortcuts work in any state.
+                    if let Some(action) = map_media_key(key, live) {
+                        handle_media_action(action);
                         return;
                     }
                     // On the corner: OK is its own; any other key leaves it.
@@ -1479,15 +1610,15 @@ fn playback(
                         match key {
                             "ArrowLeft" if live => zap(-1),
                             "ArrowRight" if live => zap(1),
-                            "ArrowLeft" => seek_by(-10.0),
-                            "ArrowRight" => seek_by(10.0),
+                            "ArrowLeft" => seek_by(-seek_step()),
+                            "ArrowRight" => seek_by(seek_step()),
                             "Enter" => toggle(),
                             "ArrowUp" | "ArrowDown" if corner() => {
                                 on_corner.set(true);
                                 corner_button.focus();
                             }
-                            "ArrowLeft" | "ArrowRight" | "ArrowUp" | "ArrowDown" | "Enter" => show_controls(),
-                            // A keyboard's own keys (space, k, m, f, the digits, Escape).
+                            "ArrowUp" | "ArrowDown" => show_controls(),
+                            // A keyboard's own keys (space, k, m, f, the digits).
                             key => {
                                 if !(has_keyboard() && web_key(key)) {
                                     show_controls();
@@ -1510,8 +1641,8 @@ fn playback(
                             on_corner.set(true);
                             corner_button.focus();
                         }
-                        "ArrowLeft" if row == 2 => seek_by(-10.0),
-                        "ArrowRight" if row == 2 => seek_by(10.0),
+                        "ArrowLeft" if row == 2 => seek_by(-seek_step()),
+                        "ArrowRight" if row == 2 => seek_by(seek_step()),
                         "ArrowLeft" if col > 0 => focus_at((row, col - 1)),
                         "ArrowRight" if col + 1 < rows[row].len() => focus_at((row, col + 1)),
                         "Enter" if row < 2 => {
@@ -1559,6 +1690,7 @@ fn playback(
                 .prop("audio", move || json!(current_audio.get().unwrap_or(-1)))
                 .prop("rate", move || json!(rate.get()))
                 .prop("aspectMode", move || json!(aspect.get().prop_value()))
+                .prop("matchFrameRate", move || json!(crate::settings::settings().match_frame_rate))
                 // mpv's (a Mac): a phone and a TV have keys for the volume.
                 .prop("volume", move || json!(volume.get()))
                 .prop("muted", move || json!(muted.get()))
@@ -1656,14 +1788,23 @@ fn playback(
                             // The web: the volume and full screen (a phone and a TV have keys and a
                             // screen of their own).
                             .child(has_keyboard().then(|| volume_control(volume, muted)))
-                            .child(has_audio_choice.then(|| round_button(Phosphor::SpeakerHigh, "Audio", move || audio_open.set(true)).element_ref(&audio_button)))
-                            .child(has_subtitles.then(|| round_button(Phosphor::Subtitles, "Subtitles", move || subtitles_open.set(true)).element_ref(&subtitles_button)))
+                            .child(has_audio_choice.then(|| round_button(Phosphor::SpeakerHigh, "Audio", move || {
+                                crate::tv_focus::pressed(audio_button);
+                                audio_open.set(true);
+                            }).element_ref(&audio_button)))
+                            .child(has_subtitles.then(|| round_button(Phosphor::Subtitles, "Subtitles", move || {
+                                crate::tv_focus::pressed(subtitles_button);
+                                subtitles_open.set(true);
+                            }).element_ref(&subtitles_button)))
                             // Casting, from a phone, where there is a Chromecast to cast to.
                             .child(when(
                                 crate::components::can_cast,
                                 move || round_button(move || if crate::cast::active().is_some() { Phosphor::ScreencastFill.src() } else { Phosphor::Screencast.src() }, "Cast", crate::components::open_cast_sheet),
                             ))
-                            .child(round_button(Phosphor::DotsThree, "Speed and version", move || options_open.set(true)).element_ref(&options_button))
+                            .child(round_button(Phosphor::DotsThree, "Speed and version", move || {
+                                crate::tv_focus::pressed(options_button);
+                                options_open.set(true);
+                            }).element_ref(&options_button))
                             .child(has_keyboard().then(|| {
                                 round_button(Phosphor::CornersOut, "Full screen", move || {
                                     toggle_fullscreen();
@@ -1684,7 +1825,7 @@ fn playback(
                                     .style_when(move || !can_zap(-1), |s| s.opacity(0.4))
                                     .into_element()
                             } else {
-                                round_button(Phosphor::ArrowCounterClockwise, "Back 10 seconds", move || seek_by(-10.0)).element_ref(&back_button).into_element()
+                                round_button(Phosphor::ArrowCounterClockwise, "Back", move || seek_by(-seek_step())).element_ref(&back_button).into_element()
                             })
                             .child(
                                 round_button(
@@ -1701,7 +1842,7 @@ fn playback(
                                     .style_when(move || !can_zap(1), |s| s.opacity(0.4))
                                     .into_element()
                             } else {
-                                round_button(Phosphor::ArrowClockwise, "Forward 10 seconds", move || seek_by(10.0)).element_ref(&forward_button).into_element()
+                                round_button(Phosphor::ArrowClockwise, "Forward", move || seek_by(seek_step())).element_ref(&forward_button).into_element()
                             }),
                     )
                     .child(
@@ -1796,6 +1937,42 @@ fn playback(
             view().gap_3().child(tracks).child(subtitle_adjustments(delay, can_sync.clone())).into_element()
         }))
         .child(options_sheet(options_open, stats_open, rate, aspect, item.clone(), resolved.source_id, resume.clone()))
+        .child(shortcuts_sheet(shortcuts_open))
+}
+
+/// Compact overlay listing keyboard, hardware remote, and gamepad playback shortcuts.
+fn shortcuts_sheet(open: Signal<bool>) -> impl IntoElement {
+    const ENTRIES: [(&str, &str); 10] = [
+        ("Space / K / PlayPause", "Play or pause"),
+        ("← / → / J / L / RW / FF", "Seek backward / forward"),
+        ("S", "Skip active intro, recap, or credits"),
+        ("C / Subtitles", "Cycle subtitles"),
+        ("Z", "Cycle aspect mode (Fit / Fill / Zoom)"),
+        ("I / Info", "Toggle Stats for Nerds"),
+        ("Ch+ / Ch- / PgUp / PgDn", "Previous / next live channel"),
+        ("M / F / N", "Mute / Fullscreen / Next episode"),
+        ("0–9", "Jump to 0%–90% of video"),
+        ("? / Esc / Stop", "Toggle shortcuts / Stop playback"),
+    ];
+    ui::sheet(open, "Shortcuts", move || {
+        ui::menu_group(
+            ENTRIES
+                .iter()
+                .map(|(keys, desc)| {
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .px_4()
+                        .py_3()
+                        .child(text(*keys).text_sm().font_weight(FontWeight::SEMIBOLD).text_color(theme().foreground))
+                        .child(text(*desc).text_sm().text_color(theme().muted_foreground))
+                        .into_element()
+                })
+                .collect(),
+        )
+    })
 }
 
 /// Under the subtitles to pick: their size (the setting, as Settings has it) and their sync (this
@@ -2493,5 +2670,50 @@ mod tests {
             find_auto_skip_segment(&segments, 105_000.0, &settings, &skipped, false, None),
             Some((1, SegmentKind::Outro, 130_000.0))
         );
+    }
+
+    #[test]
+    fn map_media_key_handles_remote_media_channels_and_shortcuts() {
+        // Hardware remote transport keys work on both VOD and live.
+        assert_eq!(map_media_key("MediaPlayPause", false), Some(MediaKeyAction::TogglePlay));
+        assert_eq!(map_media_key("PlayPause", true), Some(MediaKeyAction::TogglePlay));
+        assert_eq!(map_media_key("MediaPlay", false), Some(MediaKeyAction::Play));
+        assert_eq!(map_media_key("Play", true), Some(MediaKeyAction::Play));
+        assert_eq!(map_media_key("MediaPause", false), Some(MediaKeyAction::Pause));
+        assert_eq!(map_media_key("Pause", true), Some(MediaKeyAction::Pause));
+        assert_eq!(map_media_key("MediaStop", false), Some(MediaKeyAction::Stop));
+        assert_eq!(map_media_key("Stop", true), Some(MediaKeyAction::Stop));
+
+        // Seek and skip are VOD-only.
+        assert_eq!(map_media_key("MediaRewind", false), Some(MediaKeyAction::SeekBack));
+        assert_eq!(map_media_key("Rewind", false), Some(MediaKeyAction::SeekBack));
+        assert_eq!(map_media_key("MediaRewind", true), None);
+        assert_eq!(map_media_key("MediaFastForward", false), Some(MediaKeyAction::SeekForward));
+        assert_eq!(map_media_key("FastForward", false), Some(MediaKeyAction::SeekForward));
+        assert_eq!(map_media_key("FastForward", true), None);
+        assert_eq!(map_media_key("s", false), Some(MediaKeyAction::SkipSegment));
+        assert_eq!(map_media_key("S", false), Some(MediaKeyAction::SkipSegment));
+        assert_eq!(map_media_key("s", true), None);
+
+        // Channel zapping is live-only.
+        assert_eq!(map_media_key("ChannelUp", true), Some(MediaKeyAction::ChannelUp));
+        assert_eq!(map_media_key("PageUp", true), Some(MediaKeyAction::ChannelUp));
+        assert_eq!(map_media_key("ChannelDown", true), Some(MediaKeyAction::ChannelDown));
+        assert_eq!(map_media_key("PageDown", true), Some(MediaKeyAction::ChannelDown));
+        assert_eq!(map_media_key("ChannelUp", false), None);
+        assert_eq!(map_media_key("PageUp", false), None);
+        assert_eq!(map_media_key("ChannelDown", false), None);
+        assert_eq!(map_media_key("PageDown", false), None);
+
+        // Subtitles, stats, aspect, and shortcuts work on both.
+        assert_eq!(map_media_key("c", false), Some(MediaKeyAction::ToggleSubtitles));
+        assert_eq!(map_media_key("ClosedCaptionToggle", true), Some(MediaKeyAction::ToggleSubtitles));
+        assert_eq!(map_media_key("i", false), Some(MediaKeyAction::ToggleStats));
+        assert_eq!(map_media_key("Info", true), Some(MediaKeyAction::ToggleStats));
+        assert_eq!(map_media_key("z", false), Some(MediaKeyAction::CycleAspect));
+        assert_eq!(map_media_key("Z", true), Some(MediaKeyAction::CycleAspect));
+        assert_eq!(map_media_key("?", false), Some(MediaKeyAction::ShowShortcuts));
+        assert_eq!(map_media_key("?", true), Some(MediaKeyAction::ShowShortcuts));
+        assert_eq!(map_media_key("UnknownKey", false), None);
     }
 }

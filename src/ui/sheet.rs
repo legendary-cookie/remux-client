@@ -251,6 +251,29 @@ fn back_swipe() -> PanActivation {
 }
 
 fn sized(size: Size, open: Signal<bool>, label: SharedString, title: Title, back: Option<Back>, first: Option<ElementRef>, body: Body) -> AnyElement {
+    let was_open = stored(false);
+    effect(move || {
+        let is_open = open.get();
+        let prev = was_open.with(|prev| {
+            let old = *prev;
+            *prev = is_open;
+            old
+        });
+        if is_open && !prev {
+            crate::tv_focus::push_sheet_return(None);
+        } else if !is_open && prev {
+            crate::tv_focus::pop_sheet_return();
+        }
+    });
+    cleanup(move || {
+        if was_open.with(|prev| {
+            let old = *prev;
+            *prev = false;
+            old
+        }) {
+            crate::tv_focus::pop_sheet_return();
+        }
+    });
     if is_tv() {
         return tv_from_below(open, label, title, back, first, body);
     }
@@ -269,7 +292,11 @@ fn tv_from_below(open: Signal<bool>, label: SharedString, title: Title, back: Op
     // goes on to the rows): what had it is under the sheet.
     effect(move || {
         if open.get() {
-            set_timeout(std::time::Duration::from_millis(700), move || first.unwrap_or(close).focus());
+            set_timeout(std::time::Duration::from_millis(700), move || {
+                if open.get_untracked() {
+                    first.unwrap_or(close).focus();
+                }
+            });
         }
     });
     // A page of a sheet with pages opened or left: the row that had the focus is gone with the
@@ -341,7 +368,11 @@ fn from_below(size: Size, open: Signal<bool>, label: SharedString, title: Title,
     let close = element_ref();
     effect(move || {
         if open.get() && crate::ui::tokens::keys_now() {
-            set_timeout(std::time::Duration::from_millis(700), move || first.unwrap_or(close).focus());
+            set_timeout(std::time::Duration::from_millis(700), move || {
+                if open.get_untracked() {
+                    first.unwrap_or(close).focus();
+                }
+            });
         }
     });
     // Android's back button (and Escape) on a page opened from another goes back to it, as the

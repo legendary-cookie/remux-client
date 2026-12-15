@@ -33,6 +33,15 @@ pub fn set_session(server: JellyfinServer) {
     global::<Session>().set(Session(Some(Arc::new(server))));
 }
 
+/// Resumes `stored` and makes it the active session; returns `Ok(false)` when its token expired.
+pub async fn switch_account(stored: Stored) -> Result<bool> {
+    let Some(server) = JellyfinServer::resume(stored).await? else {
+        return Ok(false);
+    };
+    set_session(server);
+    Ok(true)
+}
+
 /// Whether the app runs without the server (it could not be reached as it started): it shows
 /// the downloads then (`pages::offline`).
 #[derive(Clone, Copy, Default, PartialEq)]

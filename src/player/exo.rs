@@ -110,6 +110,10 @@ impl NativeComponent for Exo {
                     self.call(env, "setAspectMode", "(Ljava/lang/String;)V", &[JValue::Object(&mode)]);
                 }
             }
+            "matchFrameRate" => {
+                let enabled = value.and_then(JsonValue::as_bool).unwrap_or(false);
+                self.call(env, "setMatchFrameRate", "(Z)V", &[JValue::Bool(enabled.into())]);
+            }
             _ => {}
         }
     }

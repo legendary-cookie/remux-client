@@ -38,10 +38,58 @@ struct Targets {
 thread_local! {
     static SCOPES: RefCell<HashMap<u64, Targets>> = RefCell::default();
     static MENU: Cell<Option<ElementRef>> = const { Cell::new(None) };
+    static MUSIC_BAR: Cell<Option<(u64, ElementRef)>> = const { Cell::new(None) };
     static NEXT: Cell<u64> = const { Cell::new(1) };
     /// The scopes there are, the last made last: the menu goes down into the top one.
     static STACK: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+    /// Saved focus targets across nested modal sheets.
+    static SHEET_RETURNS: RefCell<FocusRestoreStack> = RefCell::default();
 }
+
+/// Pure, LIFO stack of focus return targets across nested sheets and modals.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FocusHistory<T> {
+    stack: Vec<Option<T>>,
+}
+
+impl<T> Default for FocusHistory<T> {
+    fn default() -> Self {
+        Self { stack: Vec::new() }
+    }
+}
+
+impl<T> FocusHistory<T> {
+    #[allow(dead_code)]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push(&mut self, target: Option<T>) {
+        self.stack.push(target);
+    }
+
+    pub fn pop(&mut self) -> Option<T> {
+        self.stack.pop().flatten()
+    }
+
+    #[allow(dead_code)]
+    pub fn len(&self) -> usize {
+        self.stack.len()
+    }
+
+    #[allow(dead_code)]
+    pub fn is_empty(&self) -> bool {
+        self.stack.is_empty()
+    }
+
+    #[allow(dead_code)]
+    pub fn clear(&mut self) {
+        self.stack.clear();
+    }
+}
+
+/// Focus restoration stack for modal sheets.
+pub type FocusRestoreStack = FocusHistory<ElementRef>;
 
 fn next_id() -> u64 {
     NEXT.with(|next| {
@@ -149,7 +197,8 @@ impl Scope {
         moved
     }
 
-    /// To the first card of the first row after `row` (`None`: the first row of the page).
+    /// To the first card of the first row after `row` (`None`: the first row of the page),
+    /// or to the visible music mini-bar when already at the last row.
     pub fn to_row_after(self, row: Option<usize>) -> bool {
         let next = self
             .with(|targets| match row {
@@ -157,7 +206,16 @@ impl Scope {
                 None => targets.rows.values().next().map(|(_, target)| *target),
             })
             .flatten();
-        self.focus_row(next)
+        if self.focus_row(next) {
+            return true;
+        }
+        to_music_bar()
+    }
+
+    /// To the first card of the last row on this page, falling back to Play or top.
+    pub fn to_last_row(self) -> bool {
+        let last = self.with(|targets| targets.rows.values().next_back().map(|(_, target)| *target)).flatten();
+        self.focus_row(last) || self.to_play() || focus(self.with(|targets| targets.top).flatten())
     }
 
     /// To the first card of the row before `row`, or the hero's play button above the first row.
@@ -201,7 +259,30 @@ thread_local! {
 
 /// `target` was pressed: if it opens a page, Back comes back to it (when keys drive the app).
 pub fn pressed(target: ElementRef) {
+    crate::components::note_activity();
     PRESSED.with(|pressed| pressed.set(Some((target, nsh_core::time::unix_ms()))));
+}
+
+fn recent_pressed() -> Option<ElementRef> {
+    let now = nsh_core::time::unix_ms();
+    PRESSED.with(Cell::get).filter(|(_, at)| now - at < 1000.0).map(|(target, _)| target)
+}
+
+/// Saves `target` (or the most recently pressed focusable view) to restore when a sheet closes.
+pub fn push_sheet_return(target: Option<ElementRef>) {
+    let saved = target.or_else(recent_pressed);
+    SHEET_RETURNS.with(|stack| stack.borrow_mut().push(saved));
+}
+
+/// Pops the top sheet return target and schedules deterministic focus restoration when keys drive
+/// the app. Falls back to `Scope::top().to_play()` or `to_first(place)` if none was saved.
+pub fn pop_sheet_return() -> bool {
+    let saved = SHEET_RETURNS.with(|stack| stack.borrow_mut().pop());
+    if !crate::ui::tokens::keys_now() {
+        return false;
+    }
+    global::<SheetRestore>().set(SheetRestore(Some((saved, next_id()))));
+    true
 }
 
 thread_local! {
@@ -262,6 +343,11 @@ pub fn closed(place: crate::nav::Place, depth: usize) {
 #[derive(Clone, Copy, Default)]
 struct GiveBack(Option<ElementRef>);
 
+/// What gets the focus back once a modal sheet closes (scheduled on the shell so it survives
+/// the sheet being unmounted).
+#[derive(Clone, Copy, Default, PartialEq)]
+struct SheetRestore(Option<(Option<ElementRef>, u64)>);
+
 /// The first element of `place` to get the focus once the place shows (a view that is not shown
 /// takes none). Through the shell: a timer of the caller's (a row of the menu, which closes with
 /// the press) would go with it.
@@ -272,8 +358,8 @@ pub fn to_first_later(place: crate::nav::Place) {
     global::<FirstLater>().set(FirstLater(Some((place, next_id()))));
 }
 
-/// Gives the focus back to what opened a page that closed, and to a place's first element: made
-/// once, by the shell.
+/// Gives the focus back to what opened a page or sheet that closed, and to a place's first
+/// element: made once, by the shell.
 pub fn give_back() {
     effect(|| {
         // Only when keys drive the app: a click on the menu leaves the focus alone.
@@ -289,6 +375,41 @@ pub fn give_back() {
             set_timeout(std::time::Duration::from_millis(400), move || opener.focus());
         }
     });
+    effect(|| {
+        if let SheetRestore(Some((saved, _))) = global::<SheetRestore>().get()
+            && crate::ui::tokens::keys_now()
+        {
+            // Once the sheet's dismiss animation finishes.
+            set_timeout(std::time::Duration::from_millis(220), move || {
+                if !crate::ui::tokens::keys_now() {
+                    return;
+                }
+                if let Some(target) = saved {
+                    target.focus();
+                } else if !crate::pages::player::is_open_untracked() && !Scope::top().to_play() {
+                    to_first(crate::nav::place_untracked());
+                }
+            });
+        }
+    });
+}
+
+/// Registers the music mini-bar button target for TV remote reachability until unmounted.
+pub fn set_music_bar(target: ElementRef) {
+    let id = next_id();
+    MUSIC_BAR.with(|bar| bar.set(Some((id, target))));
+    cleanup(move || {
+        MUSIC_BAR.with(|bar| {
+            if bar.get().is_some_and(|(kept, _)| kept == id) {
+                bar.set(None);
+            }
+        });
+    });
+}
+
+/// Moves focus to the music mini-bar when it is visible.
+pub fn to_music_bar() -> bool {
+    focus(MUSIC_BAR.with(Cell::get).map(|(_, target)| target))
 }
 
 /// The menu is `target`: one for the app.
@@ -351,6 +472,7 @@ thread_local! {
 pub fn root_scroll(place: crate::nav::Place, target: ElementRef) -> impl Fn(&ScrollEvent) + Copy + 'static {
     ROOT_SCROLLS.with(|scrolls| scrolls.borrow_mut().insert(place, target));
     move |event: &ScrollEvent| {
+        crate::components::note_activity();
         let down = event.offset.y.0 > 24.0;
         let scrolled = global::<Scrolled>();
         if scrolled.with_untracked(|scrolled| scrolled.0[place.index()] != down) {
@@ -398,5 +520,52 @@ pub fn to_first(place: crate::nav::Place) {
     let first = FIRSTS.with(|firsts| firsts.borrow().get(&place).cloned());
     if !first.is_some_and(|first| first()) {
         to_menu();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::FocusHistory;
+
+    #[test]
+    fn focus_history_push_pop_and_empty_fallback() {
+        let mut history = FocusHistory::<u32>::new();
+        assert!(history.is_empty());
+        assert_eq!(history.len(), 0);
+        assert_eq!(history.pop(), None);
+
+        history.push(Some(42));
+        assert!(!history.is_empty());
+        assert_eq!(history.len(), 1);
+        assert_eq!(history.pop(), Some(42));
+        assert!(history.is_empty());
+        assert_eq!(history.pop(), None);
+    }
+
+    #[test]
+    fn focus_history_preserves_nested_sheet_order_with_missing_targets() {
+        let mut history = FocusHistory::<&'static str>::default();
+        history.push(Some("hero-play"));
+        history.push(None);
+        history.push(Some("settings-playback"));
+        assert_eq!(history.len(), 3);
+
+        // Innermost sheet restores its own target.
+        assert_eq!(history.pop(), Some("settings-playback"));
+        // Middle sheet had no saved target -> None triggers fallback without losing outer target.
+        assert_eq!(history.pop(), None);
+        // Outermost sheet still restores its original target.
+        assert_eq!(history.pop(), Some("hero-play"));
+        assert!(history.is_empty());
+    }
+
+    #[test]
+    fn focus_history_clear_resets_stack() {
+        let mut history = FocusHistory::<usize>::new();
+        history.push(Some(1));
+        history.push(Some(2));
+        history.clear();
+        assert!(history.is_empty());
+        assert_eq!(history.pop(), None);
     }
 }

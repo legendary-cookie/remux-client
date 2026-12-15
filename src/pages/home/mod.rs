@@ -6,7 +6,28 @@ mod rows;
 
 use nsh_core::prelude::*;
 
+use crate::components::{register_backdrops, ScreensaverItem};
+use crate::hooks::server;
+use crate::media::{ImageType, Media};
 use crate::nav;
+
+/// Feeds already-fetched Home items into the ambient screensaver (zero extra network requests).
+pub(super) fn register_home_backdrops(items: &[Media]) {
+    let srv = server();
+    let slides: Vec<ScreensaverItem> = items
+        .iter()
+        .filter_map(|media| {
+            let backdrop_url = srv.image_url(media, ImageType::Backdrop)?;
+            let year = media.release_date.map(|date| date.format("%Y").to_string());
+            Some(ScreensaverItem {
+                title: media.title.clone(),
+                year,
+                backdrop_url,
+            })
+        })
+        .collect();
+    register_backdrops(slides);
+}
 
 /// The home page: no header, the hero goes up to the top of the screen.
 pub fn home() -> AnyElement {

@@ -10,3 +10,4 @@ pub mod login;
 pub mod music;
 pub mod offline;
 pub mod player;
+pub mod profiles;

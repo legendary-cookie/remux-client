@@ -93,8 +93,19 @@ pub fn App() -> impl IntoElement {
     if ui::tokens::is_tv() {
         linux::tv_size();
     }
+    // Show the household profile picker before entering the shell when configured and 2+ accounts exist.
+    if pages::profiles::should_show_on_launch(untracked(settings::settings).profile_picker_on_launch, session::accounts().len()) {
+        pages::profiles::open_profile_picker();
+    }
     // The account used last, if its token is still good; else the login screen.
     let restoring = resource(|| Some(()), |(), _| async { hooks::sign_in().await.map_err(|error| error.to_string()) });
+    // If initial restore ends on the login screen, dismiss the launch profile picker so signing in
+    // proceeds straight into the shell.
+    effect(move || {
+        if restoring.get() == Some(false) || restoring.error().is_some() {
+            pages::profiles::close_profile_picker();
+        }
+    });
     // The server can't be reached: what is downloaded plays without it.
     effect(move || {
         if let Some(error) = restoring.error() {
@@ -112,7 +123,11 @@ pub fn App() -> impl IntoElement {
                 if hooks::offline() {
                     untracked(|| pages::offline::offline().into_element())
                 } else if hooks::session().is_some() {
-                    untracked(|| shell::shell().into_element())
+                    if pages::profiles::profile_picker_active() {
+                        untracked(pages::profiles::profile_picker)
+                    } else {
+                        untracked(|| shell::shell().into_element())
+                    }
                 } else if restoring.get().is_some() || restoring.error().is_some() {
                     untracked(|| pages::login::login().into_element())
                 } else {

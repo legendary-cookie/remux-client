@@ -49,6 +49,11 @@ pub fn hero(types: Vec<crate::media::MediaType>, on_open: impl Fn(Media) + Copy 
         let query = query.clone();
         async move { api::get_media_cached(server(), &query).await.map_err(|error| error.to_string()) }
     });
+    effect(move || {
+        if let Some(loaded) = items.get() {
+            super::register_home_backdrops(&loaded);
+        }
+    });
     let list = move || items.get().unwrap_or_default();
     let index = signal(0u32);
     view()

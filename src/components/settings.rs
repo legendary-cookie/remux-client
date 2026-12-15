@@ -35,6 +35,7 @@ enum Page {
     AudioLanguage,
     MetadataLanguage,
     Layout,
+    Screensaver,
 }
 
 impl Page {
@@ -60,6 +61,7 @@ impl Page {
             Page::AudioLanguage => "Audio language",
             Page::MetadataLanguage => "Titles and descriptions",
             Page::Layout => "Layout",
+            Page::Screensaver => "Screensaver",
         }
     }
 }
@@ -141,6 +143,7 @@ fn page_of(page: Page) -> AnyElement {
             Page::AudioLanguage => language_page(Which::Audio).into_element(),
             Page::MetadataLanguage => metadata_language_page().into_element(),
             Page::Layout => layout_page().into_element(),
+            Page::Screensaver => screensaver_page().into_element(),
         })
         .into_element()
 }
@@ -154,7 +157,9 @@ fn main_page() -> impl IntoElement {
     let server = server();
     let username = server.username.clone();
     let admin_url = format!("{}/web/#/dashboard", server.address());
-    let accounts: Vec<_> = session::accounts().into_iter().filter(|stored| !stored.is_account_of(&server.to_stored())).collect();
+    let all_accounts = session::accounts();
+    let has_multiple_accounts = all_accounts.len() > 1;
+    let accounts: Vec<_> = all_accounts.into_iter().filter(|stored| !stored.is_account_of(&server.to_stored())).collect();
     view()
         .gap_4()
         .child(ui::menu_group(vec![ui::menu_row(Some(Phosphor::UserCircle), if username.is_empty() { "User".to_owned() } else { username }, true, || go(Page::Account))]))
@@ -182,32 +187,37 @@ fn main_page() -> impl IntoElement {
                 ui::menu_row(None, "Library order", true, || go(Page::Libraries)),
                 ui::menu_row(None, headers_label, true, || go(Page::CustomHeaders)),
                 ui::menu_row(None, format!("Layout: {}", settings.layout.name()), true, || go(Page::Layout)),
+                ui::menu_row(None, format!("Screensaver: {}", screensaver_label(settings.screensaver_minutes)), true, || go(Page::Screensaver)),
             ];
             ui::menu_group(rows).into_element()
         }))
         // The other accounts of this device, and a way to sign in as one that is not there yet.
         .child(ui::menu_heading("Accounts"))
-        .child(ui::menu_group(
-            accounts
-                .into_iter()
-                .map(|stored| {
-                    let label = format!("{} · {}", stored.username, stored.name);
-                    ui::menu_row(Some(Phosphor::UserCircle), label, true, move || {
-                        let stored = stored.clone();
-                        spawn(async move {
-                            if let Ok(Some(server)) = crate::server::JellyfinServer::resume(stored).await {
-                                close();
-                                hooks::set_session(server);
-                            }
-                        });
-                    })
-                })
-                .chain(std::iter::once(ui::menu_row(Some(Phosphor::Plus), "Add account", false, || {
+        .child(ui::menu_group({
+            let mut rows = Vec::new();
+            if has_multiple_accounts {
+                rows.push(ui::menu_row(Some(Phosphor::Users), "Switch profile", true, || {
                     close();
-                    hooks::sign_out();
-                })))
-                .collect(),
-        ))
+                    crate::pages::profiles::open_profile_picker();
+                }));
+            }
+            rows.extend(accounts.into_iter().map(|stored| {
+                let label = format!("{} · {}", stored.username, stored.name);
+                ui::menu_row(Some(Phosphor::UserCircle), label, true, move || {
+                    let stored = stored.clone();
+                    spawn(async move {
+                        if let Ok(true) = hooks::switch_account(stored).await {
+                            close();
+                        }
+                    });
+                })
+            }));
+            rows.push(ui::menu_row(Some(Phosphor::Plus), "Add account", false, || {
+                close();
+                hooks::sign_out();
+            }));
+            rows
+        }))
         .child(ui::menu_note("Accounts that you signed in with stay here: sign in to one again without a password."))
         // The web has the browser's console instead.
         .child((!cfg!(target_arch = "wasm32")).then(log_row))
@@ -253,10 +263,18 @@ fn log_row() -> impl IntoElement {
 }
 
 fn account_page() -> impl IntoElement {
-    ui::menu_group(vec![
-        ui::menu_row(None, "Quick Connect", true, || go(Page::QuickConnect)),
-        ui::menu_row(None, "Password", true, || go(Page::Password)),
-    ])
+    view()
+        .gap_3()
+        .child(ui::menu_group(vec![
+            ui::menu_row(None, "Quick Connect", true, || go(Page::QuickConnect)),
+            ui::menu_row(None, "Password", true, || go(Page::Password)),
+        ]))
+        .child(ui::menu_group(vec![ui::switch_row(
+            "Profile picker on launch",
+            || crate::settings::settings().profile_picker_on_launch,
+            |on| crate::settings::update(|settings| settings.profile_picker_on_launch = on),
+        )]))
+        .child(ui::menu_note("Shows the \"Who's watching?\" profile picker at launch when more than one account is saved on this device."))
 }
 
 /// Signs another device in as this user, with the code it shows.
@@ -413,6 +431,13 @@ fn max_bitrate_label(mbps: Option<u32>) -> String {
     }
 }
 
+fn screensaver_label(minutes: Option<u32>) -> String {
+    match minutes {
+        None | Some(0) => "Off".to_owned(),
+        Some(n) => format!("{n} min"),
+    }
+}
+
 fn playback_page() -> impl IntoElement {
     let hdr = crate::capabilities::display_hdr();
     view()
@@ -454,17 +479,24 @@ fn playback_page() -> impl IntoElement {
                 )]))
                 .child(ui::menu_note("Off, the server makes HDR titles SDR for this device."))
         }))
-        // Android: Dolby to the receiver as it is, or decoded here (where the volume works).
+        // Android: Dolby passthrough and display refresh-rate matching.
         .child(cfg!(target_os = "android").then(|| {
             view()
                 .gap_3()
-                .child(ui::menu_group(vec![ui::switch_row(
-                    "Audio passthrough",
-                    || !crate::settings::settings().passthrough_off,
-                    |on| crate::settings::update(|settings| settings.passthrough_off = !on),
-                )]))
+                .child(ui::menu_group(vec![
+                    ui::switch_row(
+                        "Audio passthrough",
+                        || !crate::settings::settings().passthrough_off,
+                        |on| crate::settings::update(|settings| settings.passthrough_off = !on),
+                    ),
+                    ui::switch_row(
+                        "Match display frame rate",
+                        || crate::settings::settings().match_frame_rate,
+                        |on| crate::settings::update(|settings| settings.match_frame_rate = on),
+                    ),
+                ]))
                 .child(ui::menu_note(
-                    "Sends Dolby audio to your receiver or TV as it is, for surround sound. The volume of this device then can't change it: turn it off to decode the audio here instead.",
+                    "Audio passthrough sends Dolby audio to your receiver or TV as it is (turn it off to control volume here). Match display frame rate switches your TV's refresh rate to match the video on Android 11+.",
                 ))
         }))
         // Downloads: over Wi-Fi only, unless asked.
@@ -812,6 +844,31 @@ fn layout_page() -> impl IntoElement {
         .child(ui::menu_note(format!(
             "Standard follows the window: a phone's, a tablet's, a desktop's. TV is for a TV with a remote: larger, and hard to use on a phone. Automatic takes the TV layout on an Android TV, in Steam's Game Mode, and on a screen of 40 inches or more or one named a TV. {found} Remux shows {now} now. A change takes effect after a restart: close Remux completely and open it again."
         )))
+}
+
+fn screensaver_page() -> impl IntoElement {
+    const OPTIONS: [Option<u32>; 5] = [None, Some(5), Some(10), Some(15), Some(30)];
+    view()
+        .gap_3()
+        .child(dynamic(|| {
+            let current = crate::settings::settings().screensaver_minutes;
+            ui::menu_group(
+                OPTIONS
+                    .into_iter()
+                    .map(|choice| {
+                        let label = match choice {
+                            None => "Off".to_owned(),
+                            Some(n) => format!("{n} minutes"),
+                        };
+                        ui::menu_choice_checked(label, None, choice == current, move || {
+                            crate::settings::update(|settings| settings.screensaver_minutes = choice);
+                        })
+                    })
+                    .collect(),
+            )
+            .into_element()
+        }))
+        .child(ui::menu_note("Dims the screen into a slideshow of Home backdrops after being idle. Suppressed while watching video; press any key or tap to wake."))
 }
 
 /// A sample subtitle over a still of a film, in the look of the settings, as large as in the

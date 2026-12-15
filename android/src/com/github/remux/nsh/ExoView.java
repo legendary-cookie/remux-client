@@ -3,10 +3,13 @@ package com.github.remux.nsh;
 import android.content.Context;
 import android.graphics.Color;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.Log;
 import android.view.Gravity;
+import android.view.Surface;
+import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 import android.widget.FrameLayout;
 
@@ -51,6 +54,8 @@ public final class ExoView extends FrameLayout {
     private static final String TAG = "Remux";
     private static final int RESIZE_MODE_FIT = 0;
     private static final int RESIZE_MODE_ZOOM = 4;
+    /** Settle delay before calling Surface.setFrameRate (guards Amlogic early-FRA glitch). */
+    private static final long FRAME_RATE_SETTLE_MS = 500L;
 
     private final Handler main = new Handler(Looper.getMainLooper());
     private final SurfaceView surface;
@@ -58,6 +63,15 @@ public final class ExoView extends FrameLayout {
     private float aspect = 16f / 9f;
     private int resizeMode = RESIZE_MODE_FIT;
     private float zoomScale = 1.0f;
+    private boolean matchFrameRate = false;
+    private float appliedFrameRate = 0f;
+    private float pendingFrameRate = 0f;
+    private final Runnable applyFrameRateRunnable = new Runnable() {
+        @Override
+        public void run() {
+            applyPendingFrameRate();
+        }
+    };
 
     private volatile String state = "{}";
     private String error = "";
@@ -142,6 +156,99 @@ public final class ExoView extends FrameLayout {
         }
     }
 
+    /** Enables or disables Android 11+ display refresh-rate matching with an Amlogic settle delay. */
+    public void setMatchFrameRate(boolean enabled) {
+        if (matchFrameRate == enabled) {
+            return;
+        }
+        matchFrameRate = enabled;
+        if (enabled) {
+            scheduleFrameRateMatch();
+        } else {
+            resetFrameRate();
+        }
+    }
+
+    private float readVideoFrameRate() {
+        ExoPlayer p = player;
+        if (p == null) {
+            return 0f;
+        }
+        Format video = p.getVideoFormat();
+        if (video != null && video.frameRate != Format.NO_VALUE && video.frameRate > 0f) {
+            return video.frameRate;
+        }
+        return 0f;
+    }
+
+    private void scheduleFrameRateMatch() {
+        main.removeCallbacks(applyFrameRateRunnable);
+        if (!matchFrameRate) {
+            resetFrameRate();
+            return;
+        }
+        float rate = readVideoFrameRate();
+        if (rate <= 0f) {
+            return;
+        }
+        pendingFrameRate = rate;
+        main.postDelayed(applyFrameRateRunnable, FRAME_RATE_SETTLE_MS);
+    }
+
+    private void applyPendingFrameRate() {
+        if (!matchFrameRate) {
+            resetFrameRate();
+            return;
+        }
+        float current = readVideoFrameRate();
+        float target = current > 0f ? current : pendingFrameRate;
+        if (target <= 0f || Math.abs(target - appliedFrameRate) < 0.01f) {
+            return;
+        }
+        if (applySurfaceFrameRate(target)) {
+            appliedFrameRate = target;
+            Log.i(TAG, "matched display frame rate to " + target + " Hz");
+        }
+    }
+
+    private void resetFrameRate() {
+        main.removeCallbacks(applyFrameRateRunnable);
+        pendingFrameRate = 0f;
+        if (appliedFrameRate > 0f) {
+            applySurfaceFrameRate(0f);
+            appliedFrameRate = 0f;
+            Log.i(TAG, "reset display frame rate");
+        }
+    }
+
+    private boolean applySurfaceFrameRate(float frameRate) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            return false;
+        }
+        SurfaceHolder holder = surface.getHolder();
+        if (holder == null) {
+            return false;
+        }
+        Surface s = holder.getSurface();
+        if (s == null || !s.isValid()) {
+            return false;
+        }
+        int compatibility = frameRate > 0f
+                ? Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE
+                : Surface.FRAME_RATE_COMPATIBILITY_DEFAULT;
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                s.setFrameRate(frameRate, compatibility, Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS);
+            } else {
+                s.setFrameRate(frameRate, compatibility);
+            }
+            return true;
+        } catch (Exception e) {
+            Log.w(TAG, "setFrameRate(" + frameRate + ") failed: " + e);
+            return false;
+        }
+    }
+
     private ExoPlayer exo() {
         if (player != null) return player;
         Context context = getContext();
@@ -184,6 +291,9 @@ public final class ExoView extends FrameLayout {
                     aspect = size.width * size.pixelWidthHeightRatio / size.height;
                     requestLayout();
                 }
+                if (matchFrameRate) {
+                    scheduleFrameRateMatch();
+                }
             }
 
             @Override
@@ -203,6 +313,9 @@ public final class ExoView extends FrameLayout {
                 }
                 applyAudio();
                 applySubtitle();
+                if (matchFrameRate) {
+                    scheduleFrameRateMatch();
+                }
             }
 
             @Override
@@ -313,6 +426,8 @@ public final class ExoView extends FrameLayout {
             }
             passthrough = wantPassthrough;
             ExoPlayer p = exo();
+            main.removeCallbacks(applyFrameRateRunnable);
+            pendingFrameRate = 0f;
             error = "";
             cues = "";
             pictures.show(new ArrayList<>());
@@ -401,12 +516,19 @@ public final class ExoView extends FrameLayout {
 
     /** Stops and lets go of the player: the element is gone. */
     public void release() {
+        resetFrameRate();
         main.removeCallbacksAndMessages(null);
         if (player != null) {
             player.release();
             player = null;
         }
         loaded = false;
+    }
+
+    @Override
+    protected void onDetachedFromWindow() {
+        resetFrameRate();
+        super.onDetachedFromWindow();
     }
 
     /** What ExoPlayer knows a subtitle of the file by, from the codec the server names. */
