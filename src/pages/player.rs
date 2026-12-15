@@ -9,7 +9,10 @@
 //! stop of its own. Back closes. On the web Remux's keys: space or k, j and l, the arrows, m, f, n,
 //! c and the digits.
 
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
 use nsh_base::{SliderValue, button, slider, theme};
@@ -21,12 +24,14 @@ use serde_json::json;
 
 use crate::capabilities::Capabilities;
 use crate::hooks::server;
-use crate::media::{Media, MediaSource, MediaType};
+use crate::media::{Media, MediaSource, MediaStreamType, MediaType};
 use crate::player::api::{self as player_api, Stage};
-use crate::player::engine::StreamKind;
+use crate::player::engine::{StreamKind, SubtitleTrack};
+use crate::player::failover::{self, DEFAULT_MAX_FAILOVER_ATTEMPTS, FailoverNext, FailoverSession};
 use crate::player::reporter::Reporter;
-use crate::player::stream::{self, ResolvedStream, SegmentKind};
-use crate::ui::{self, Apply, tokens::{is_tv, motion, scrim, track}};
+use crate::player::selector::{self, DeviceCapabilityProfile, EngineDecision};
+use crate::player::stream::{self, ResolvedStream, Segment, SegmentKind};
+use crate::ui::{self, Apply, tokens::{glass, is_tv, motion, scrim, track}};
 
 /// The web's volume, kept from one video to the next (Remux remembered it).
 #[derive(Clone, Copy, PartialEq)]
@@ -51,63 +56,290 @@ struct Playing(Option<Request>);
 #[derive(Clone, PartialEq)]
 struct Request {
     media: Media,
+    /// Monotonic identifier for this playback attempt, guarding resolve vs playback failover.
+    attempt_id: u64,
     /// The version chosen; else the server's first.
     source: Option<MediaSource>,
-    /// Ranked versions in display order for failover (wired in Wave 1B).
-    #[allow(dead_code)]
-    queue: Vec<MediaSource>,
+    /// Explicit ranked failover queue (`None` = no explicit queue supplied; `Some(vec)` = explicit
+    /// filtered/ordered queue, even if `len() == 1`, never replaced by unfiltered server sources).
+    queue: Option<Vec<MediaSource>>,
     audio: Option<i64>,
     /// A picture subtitle the server draws into the video.
     burned: Option<i64>,
     /// The subtitle to show from the start (`Some(None)`: none), else the stream's.
     subtitle: Option<Option<i64>>,
+    /// Explicit audio language preference carried across same-item failover to another file.
+    preferred_audio_lang: Option<String>,
+    /// Explicit subtitle preference carried across same-item failover (`Some(None)` = explicit
+    /// Off; `Some(Some(lang))` = explicit language; `None` = fall back to series memory).
+    preferred_subtitle: Option<Option<String>>,
     start_ms: Option<f64>,
     /// A stream the server makes, not the file as it is: after the player failed on the file.
     transcode: bool,
+    /// Preserves paused state across automatic failover transitions.
+    pub start_paused: bool,
+    /// Brief banner message shown once playback mounts (e.g. failover status).
+    toast: Option<String>,
+}
+
+/// Shared playback-intent generation so stale async lookups (e.g. `auto_play_best`) cannot start
+/// playback after a newer play, version picker, stop, or close.
+static PLAYBACK_INTENT: AtomicU64 = AtomicU64::new(0);
+
+/// Allocates a new playback intent ticket and invalidates all earlier tickets.
+pub fn begin_playback_intent() -> u64 {
+    PLAYBACK_INTENT.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+/// Returns true iff `ticket` is still the latest playback intent.
+pub fn is_playback_intent_current(ticket: u64) -> bool {
+    PLAYBACK_INTENT.load(Ordering::SeqCst) == ticket
+}
+
+fn invalidate_playback_intent() -> u64 {
+    begin_playback_intent()
+}
+
+/// Monotonic attempt counter + claimed-attempt set so resolve and playback error handlers cannot
+/// both advance the failover cursor for the same `Request`.
+static NEXT_ATTEMPT_ID: AtomicU64 = AtomicU64::new(1);
+static CLAIMED_FAILOVER_ATTEMPTS: LazyLock<Mutex<HashSet<u64>>> = LazyLock::new(Default::default);
+
+fn next_attempt_id() -> u64 {
+    NEXT_ATTEMPT_ID.fetch_add(1, Ordering::SeqCst)
+}
+
+fn try_claim_failover_attempt(attempt_id: u64) -> bool {
+    let Ok(mut claimed) = CLAIMED_FAILOVER_ATTEMPTS.lock() else {
+        return false;
+    };
+    if claimed.len() > 256 {
+        claimed.clear();
+    }
+    claimed.insert(attempt_id)
 }
 
 impl Request {
     fn of(media: Media) -> Self {
-        Self { media, source: None, queue: Vec::new(), audio: None, burned: None, subtitle: None, start_ms: None, transcode: false }
+        Self {
+            media,
+            attempt_id: next_attempt_id(),
+            source: None,
+            queue: None,
+            audio: None,
+            burned: None,
+            subtitle: None,
+            preferred_audio_lang: None,
+            preferred_subtitle: None,
+            start_ms: None,
+            transcode: false,
+            start_paused: false,
+            toast: None,
+        }
     }
 
     /// This again, from `at` (ms).
     fn from(&self, at: f64) -> Self {
-        Self { start_ms: Some(at), ..self.clone() }
+        Self { attempt_id: next_attempt_id(), start_ms: Some(at), toast: None, ..self.clone() }
     }
 }
 
-fn start(request: Request) {
+/// Active automatic failover session for the currently playing item.
+static FAILOVER: LazyLock<Mutex<Option<FailoverSession>>> = LazyLock::new(Default::default);
+
+fn cancel_failover() {
+    if let Ok(mut slot) = FAILOVER.lock() {
+        if let Some(session) = slot.as_mut() {
+            session.cancel();
+        }
+        *slot = None;
+    }
+}
+
+fn is_failover_active_for(item_id: uuid::Uuid) -> bool {
+    FAILOVER
+        .lock()
+        .ok()
+        .is_some_and(|slot| slot.as_ref().is_some_and(|s| s.belongs_to(item_id) && !s.is_cancelled()))
+}
+
+fn arm_failover(item_id: uuid::Uuid, queue: Vec<MediaSource>, initial_source_id: Option<uuid::Uuid>) {
+    if untracked(crate::settings::settings).auto_failover && queue.len() > 1 {
+        if let Ok(mut slot) = FAILOVER.lock() {
+            *slot = Some(FailoverSession::new(item_id, queue, initial_source_id, DEFAULT_MAX_FAILOVER_ATTEMPTS));
+        }
+    } else {
+        cancel_failover();
+    }
+}
+
+fn ensure_failover_armed(item_id: uuid::Uuid, sources: &[MediaSource], initial_source_id: Option<uuid::Uuid>) {
+    if !untracked(crate::settings::settings).auto_failover || sources.len() < 2 {
+        return;
+    }
+    if let Ok(mut slot) = FAILOVER.lock()
+        && slot.as_ref().is_none_or(|session| !session.belongs_to(item_id))
+    {
+        *slot = Some(FailoverSession::new(item_id, sources.to_vec(), initial_source_id, DEFAULT_MAX_FAILOVER_ATTEMPTS));
+    }
+}
+
+fn try_failover_inner(
+    attempt_id: u64,
+    item_id: uuid::Uuid,
+    failed_source_id: Option<uuid::Uuid>,
+    position_ms: f64,
+    paused: bool,
+    is_natural_eof: bool,
+    auto_failover_enabled: bool,
+) -> Option<FailoverNext> {
+    if !auto_failover_enabled || is_natural_eof {
+        return None;
+    }
+    let mut slot = FAILOVER.lock().ok()?;
+    let session = slot.as_mut()?;
+    if !session.belongs_to(item_id) || session.is_cancelled() {
+        return None;
+    }
+    if !try_claim_failover_attempt(attempt_id) {
+        return None;
+    }
+    session.next_on_error(failed_source_id, position_ms, paused, is_natural_eof)
+}
+
+fn try_failover(
+    attempt_id: u64,
+    item_id: uuid::Uuid,
+    failed_source_id: Option<uuid::Uuid>,
+    position_ms: f64,
+    paused: bool,
+    is_natural_eof: bool,
+) -> Option<FailoverNext> {
+    let enabled = untracked(crate::settings::settings).auto_failover;
+    try_failover_inner(attempt_id, item_id, failed_source_id, position_ms, paused, is_natural_eof, enabled)
+}
+
+/// Remembered audio and subtitle language preferences per TV series for binge playback.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct SeriesTrackMemory {
+    audio_lang: Option<String>,
+    /// `None` = not overridden; `Some(None)` = explicitly Off; `Some(Some(lang))` = preferred language.
+    sub_lang: Option<Option<String>>,
+}
+
+static SERIES_TRACKS: LazyLock<Mutex<HashMap<uuid::Uuid, SeriesTrackMemory>>> = LazyLock::new(Default::default);
+
+fn remember_series_audio(series_id: uuid::Uuid, lang: Option<String>) {
+    let Some(lang) = lang.filter(|l| !l.trim().is_empty()) else { return };
+    if let Ok(mut map) = SERIES_TRACKS.lock() {
+        map.entry(series_id).or_default().audio_lang = Some(lang);
+    }
+}
+
+/// Records an explicit subtitle language pick for `series_id`. Does nothing when the track has no
+/// language metadata (so unlabeled tracks never overwrite the preference with "Off").
+fn remember_series_subtitle_lang(series_id: uuid::Uuid, lang: Option<String>) {
+    let Some(lang) = lang.filter(|l| !l.trim().is_empty()) else { return };
+    if let Ok(mut map) = SERIES_TRACKS.lock() {
+        map.entry(series_id).or_default().sub_lang = Some(Some(lang));
+    }
+}
+
+/// Records that the viewer explicitly turned subtitles Off for `series_id`.
+fn remember_series_subtitle_off(series_id: uuid::Uuid) {
+    if let Ok(mut map) = SERIES_TRACKS.lock() {
+        map.entry(series_id).or_default().sub_lang = Some(None);
+    }
+}
+
+fn recalled_series_tracks(series_id: uuid::Uuid) -> Option<SeriesTrackMemory> {
+    SERIES_TRACKS.lock().ok()?.get(&series_id).cloned()
+}
+
+fn match_audio_stream_by_language(source: &MediaSource, lang: &str) -> Option<i64> {
+    source
+        .media_streams
+        .iter()
+        .find(|s| {
+            s.type_ == MediaStreamType::Audio
+                && s.language.as_deref().is_some_and(|l| l.eq_ignore_ascii_case(lang))
+        })
+        .map(|s| s.index)
+}
+
+/// Matches a subtitle track by language strictly among non-burned tracks so auto-selection never
+/// selects a burn-only picture subtitle without the server burning it in.
+fn match_non_burned_subtitle_by_language(tracks: &[SubtitleTrack], lang: &str) -> Option<i64> {
+    tracks
+        .iter()
+        .find(|t| !t.burned && t.language.as_deref().is_some_and(|l| l.eq_ignore_ascii_case(lang)))
+        .map(|t| t.index)
+}
+
+fn start_internal(mut request: Request) {
+    invalidate_playback_intent();
+    request.attempt_id = next_attempt_id();
     // Music and video do not play together.
     crate::music::pause();
     crate::tv_focus::played();
     global::<Playing>().set(Playing(Some(request)));
 }
 
+fn start_failover(
+    base: &Request,
+    next: FailoverNext,
+    preferred_audio_lang: Option<String>,
+    preferred_subtitle: Option<Option<String>>,
+) {
+    start_internal(Request {
+        media: base.media.clone(),
+        attempt_id: next_attempt_id(),
+        source: Some(next.source),
+        queue: base.queue.clone(),
+        // Stream indices differ between files; carry semantic language/Off preferences instead.
+        audio: None,
+        burned: None,
+        subtitle: None,
+        preferred_audio_lang: preferred_audio_lang.or_else(|| base.preferred_audio_lang.clone()),
+        preferred_subtitle: preferred_subtitle.or_else(|| base.preferred_subtitle.clone()),
+        start_ms: next.resume_ms,
+        transcode: false,
+        start_paused: next.paused,
+        toast: Some(format!("Trying next version ({}/{})…", next.attempt, next.max_attempts)),
+    });
+}
+
 /// Plays `media` from where it was left.
 pub fn play(media: Media) {
-    start(Request::of(media));
+    cancel_failover();
+    start_internal(Request::of(media));
 }
 
 /// Plays this version of `media` from where it was left.
 #[allow(dead_code)]
 pub fn play_source(media: Media, source: MediaSource) {
-    start(Request { source: Some(source), ..Request::of(media) });
+    cancel_failover();
+    start_internal(Request { source: Some(source), ..Request::of(media) });
 }
 
 /// Plays this version of `media` from where it was left, keeping `queue` for failover.
 pub fn play_source_with_queue(media: Media, source: MediaSource, queue: Vec<MediaSource>) {
-    start(Request { source: Some(source), queue, ..Request::of(media) });
+    arm_failover(media.id, queue.clone(), Some(source.id));
+    start_internal(Request { source: Some(source), queue: Some(queue), ..Request::of(media) });
 }
 
 /// Closes the player when it is open (music starts).
 pub fn close() {
+    invalidate_playback_intent();
+    cancel_failover();
     if global::<Playing>().with_untracked(|playing| playing.0.is_some()) {
         global::<Playing>().set(Playing(None));
     }
 }
 
 fn stop() {
+    invalidate_playback_intent();
+    cancel_failover();
     global::<Playing>().set(Playing(None));
     // The remote goes back to where playing started: the play button of the page over the
     // place, or of the place's first page (`Scope::top` is the page made last: on Home that is
@@ -188,38 +420,81 @@ fn player(request: Request) -> impl IntoElement {
         async move {
             let server = untracked(crate::cast::playback_server).unwrap_or_else(server);
             // Downloaded: the file on the device, also online (not to a Chromecast, which can't
-            // reach it, nor after the player failed on it).
-            if device.is_none() && !asked.transcode {
+            // reach it, nor when an explicit version / failover replacement or transcode was asked).
+            if device.is_none() && !asked.transcode && asked.source.is_none() {
                 if let Some((item, mut local)) = crate::downloads::playable(item_id) {
                     local.audio = asked.audio.or(local.audio);
-                    return Ok::<_, String>((item, Rc::new(local), device, server));
+                    return Ok::<_, String>((item, Rc::new(local), None::<MediaSource>, None::<EngineDecision>, device, server));
                 }
             }
             let item = server.media_details(item_id).await.map_err(|error| error.to_string())?.ok_or("not found")?;
             // The version chosen (a version's id is its file's, the same to every session); else
-            // the server's first.
-            let source = asked.source.clone().or_else(|| item.media_sources.first().cloned());
+            // the binge-matched version for a series, falling back to the server's first.
+            let source = asked
+                .source
+                .clone()
+                .or_else(|| failover::pick_binge_source(item.series_id, &item.media_sources));
+            // Only auto-arm failover from unfiltered server sources when no explicit queue was supplied.
+            if asked.queue.is_none() {
+                ensure_failover_armed(item.id, &item.media_sources, source.as_ref().map(|s| s.id));
+            }
+            let effective_audio = asked.audio.or_else(|| {
+                let lang = asked.preferred_audio_lang.clone().or_else(|| {
+                    let series_id = item.series_id?;
+                    recalled_series_tracks(series_id)?.audio_lang
+                })?;
+                match_audio_stream_by_language(source.as_ref()?, &lang)
+            });
             let capabilities = match &device {
                 Some(device) => Capabilities::chromecast(&device.model),
                 None => Capabilities::detect(),
             };
-            let resolved = stream::resolve(&server, &item, source.as_ref(), &capabilities, asked.audio, asked.burned, asked.transcode)
+            let engine_decision = if device.is_none() {
+                source.as_ref().map(|src| {
+                    let profile = DeviceCapabilityProfile::for_current_platform(&capabilities);
+                    selector::select_engine(&profile, src)
+                })
+            } else {
+                None
+            };
+            let resolved = stream::resolve(&server, &item, source.as_ref(), &capabilities, effective_audio, asked.burned, asked.transcode)
                 .await
                 .map_err(|error| error.to_string())?;
-            Ok::<_, String>((item, Rc::new(resolved), device, server))
+            Ok::<_, String>((item, Rc::new(resolved), source, engine_decision, device, server))
         }
     });
     // Where it was, when the place it plays changes.
     let resume_at = stored(request.start_ms);
     let failed_request = request.clone();
+    let resolve_failover_req = request.clone();
+    let mount_intent = PLAYBACK_INTENT.load(Ordering::SeqCst);
+    effect(move || {
+        if stream.error().is_some() {
+            if let Some(next) = try_failover(
+                resolve_failover_req.attempt_id,
+                resolve_failover_req.media.id,
+                resolve_failover_req.source.as_ref().map(|s| s.id),
+                resolve_failover_req.start_ms.unwrap_or(0.0),
+                resolve_failover_req.start_paused,
+                false,
+            ) {
+                let base = resolve_failover_req.clone();
+                set_timeout(Duration::from_millis(0), move || {
+                    if is_playback_intent_current(mount_intent) && is_failover_active_for(base.media.id) {
+                        start_failover(&base, next, None, None);
+                    }
+                });
+            }
+        }
+    });
     view()
         .absolute()
         .inset_0()
         .bg(theme().background)
         .child(dynamic(move || match (stream.get(), stream.error()) {
-            (Some((item, resolved, device, playing_server)), _) => {
+            (Some((item, resolved, active_source, engine_decision, device, playing_server)), _) => {
                 let request = Request { start_ms: resume_at.with(|at| *at), ..request.clone() };
-                untracked(move || playback(item, resolved, request, device, playing_server, resume_at).into_element())
+                untracked(move || playback(item, resolved, active_source, engine_decision, request, device, playing_server, resume_at).into_element())
             }
             (_, Some(error)) => failure(format!("Could not play it: {error}"), failed_request.clone(), None).into_element(),
             _ => view().flex_1().items_center().justify_center().child(ui::spinner()).into_element(),
@@ -243,7 +518,7 @@ fn failure(message: impl IntoReactive<SharedString>, retry: Request, other_versi
             view()
                 .flex_row()
                 .gap_3()
-                .child(ui::text_button(ui::Variant::Primary, ui::Size::Regular, Phosphor::ArrowClockwise, "Retry", move || start(retry.clone())))
+                .child(ui::text_button(ui::Variant::Primary, ui::Size::Regular, Phosphor::ArrowClockwise, "Retry", move || start_internal(retry.clone())))
                 .child(other_version.map(|other| ui::text_button(ui::Variant::Secondary, ui::Size::Regular, Phosphor::FilmStrip, "Other version", move || other())))
                 .child(ui::text_button(ui::Variant::Secondary, ui::Size::Regular, Phosphor::X, "Close", stop)),
         )
@@ -252,6 +527,8 @@ fn failure(message: impl IntoReactive<SharedString>, retry: Request, other_versi
 fn playback(
     item: Media,
     resolved: Rc<ResolvedStream>,
+    active_source: Option<MediaSource>,
+    engine_decision: Option<EngineDecision>,
     request: Request,
     device: Option<crate::cast::Device>,
     playing_server: std::sync::Arc<crate::server::JellyfinServer>,
@@ -263,11 +540,35 @@ fn playback(
     let casting = device.clone();
     let cast_engine = stored(device.as_ref().map(|device| Rc::new(crate::cast::CastEngine::connect(device))));
     let video_ref = element_ref();
-    let paused = signal(false);
+    let paused = signal(request.start_paused);
     let position = signal(0.0f64);
     let duration = signal(resolved.duration_ms / 1000.0);
+    let buffered = signal(0.0f64);
     let buffering = signal(true);
     let controls = signal(true);
+    let stats_open = signal(untracked(crate::settings::settings).stats_overlay);
+    let toast = signal(request.toast.clone());
+    let toast_seq = stored(0u32);
+    let show_toast = move |message: String| {
+        let seq = toast_seq.with(|seq| {
+            *seq = seq.wrapping_add(1);
+            *seq
+        });
+        toast.set(Some(message));
+        set_timeout(Duration::from_secs(3), move || {
+            if toast_seq.with(|now| *now) == seq {
+                toast.set(None);
+            }
+        });
+    };
+    if request.toast.is_some() {
+        let seq = toast_seq.with(|seq| *seq);
+        set_timeout(Duration::from_secs(3), move || {
+            if toast_seq.with(|now| *now) == seq {
+                toast.set(None);
+            }
+        });
+    }
     // The last time something was done: the controls go after a while without.
     let touched = stored(0u32);
     let cues = signal(String::new());
@@ -284,9 +585,24 @@ fn playback(
         let now = WebVolume { level: volume.get(), muted: muted.get() };
         untracked(|| global::<WebVolume>().set(now));
     });
-    // The subtitle shown: the one asked for, else the stream's (one drawn into the picture is
-    // the stream's too).
-    let subtitle = signal(request.subtitle.unwrap_or(resolved.subtitle));
+    // The subtitle shown: the one asked for, else failover language/Off preference, else
+    // remembered per-series preference (strictly non-burned), else the stream's.
+    let initial_subtitle = request.subtitle.unwrap_or_else(|| {
+        if request.burned.is_none() {
+            let sub_pref = request.preferred_subtitle.clone().or_else(|| {
+                let series_id = item.series_id?;
+                recalled_series_tracks(series_id)?.sub_lang
+            });
+            if let Some(sub_pref) = sub_pref {
+                return match sub_pref {
+                    None => None,
+                    Some(lang) => match_non_burned_subtitle_by_language(&resolved.subtitle_tracks, &lang).or(resolved.subtitle),
+                };
+            }
+        }
+        resolved.subtitle
+    });
+    let subtitle = signal(initial_subtitle);
     // What to play, as `ExoView.load` reads it: the stream, where to start, the WebVTT subtitles the
     // server makes, and the tracks of the file in their order.
     let source = json!({
@@ -379,14 +695,40 @@ fn playback(
         move |change: &dyn Fn(&mut Request)| {
             let mut next = resume();
             change(&mut next);
-            start(next);
+            start_internal(next);
         }
     };
+    let series_id = item.series_id;
+    let audio_langs: Rc<HashMap<i64, Option<String>>> = Rc::new(
+        resolved
+            .audio_tracks
+            .iter()
+            .map(|track| (track.index, track.language.clone()))
+            .collect(),
+    );
+    let subtitle_langs: Rc<HashMap<i64, Option<String>>> = Rc::new(
+        resolved
+            .subtitle_tracks
+            .iter()
+            .map(|track| (track.index, track.language.clone()))
+            .collect(),
+    );
+    let is_casting = casting.is_some();
+    let explicit_audio_lang = stored(request.preferred_audio_lang.clone());
+    let explicit_subtitle_pref = stored(request.preferred_subtitle.clone());
     let pick_audio = {
         let again = again.clone();
+        let audio_langs = audio_langs.clone();
         move |index: i64, codec: String| {
             audio_open.set(false);
-            if direct && Capabilities::detect().player_picks_audio(&codec) {
+            let lang = audio_langs.get(&index).cloned().flatten();
+            if let Some(lang_val) = lang.clone().filter(|l| !l.trim().is_empty()) {
+                explicit_audio_lang.with(|slot| *slot = Some(lang_val));
+            }
+            if let Some(series_id) = series_id {
+                remember_series_audio(series_id, lang);
+            }
+            if !is_casting && direct && Capabilities::detect().player_picks_audio(&codec) {
                 current_audio.set(Some(index));
                 return;
             }
@@ -397,8 +739,26 @@ fn playback(
     // stream; and to leave one of those, another stream again).
     let pick_subtitle = {
         let again = again.clone();
+        let subtitle_langs = subtitle_langs.clone();
         move |index: Option<i64>, burned: bool| {
             subtitles_open.set(false);
+            match index {
+                None => {
+                    explicit_subtitle_pref.with(|slot| *slot = Some(None));
+                    if let Some(series_id) = series_id {
+                        remember_series_subtitle_off(series_id);
+                    }
+                }
+                Some(idx) => {
+                    let lang = subtitle_langs.get(&idx).cloned().flatten();
+                    if let Some(lang_val) = lang.clone().filter(|l| !l.trim().is_empty()) {
+                        explicit_subtitle_pref.with(|slot| *slot = Some(Some(lang_val)));
+                    }
+                    if let Some(series_id) = series_id {
+                        remember_series_subtitle_lang(series_id, lang);
+                    }
+                }
+            }
             match (burned, burned_now) {
                 (true, _) => again(&|next| {
                     next.burned = index;
@@ -484,11 +844,15 @@ fn playback(
             }
         });
     };
+    // Track segment indices already skipped (auto-skipped or manually sought into) so manual seeks
+    // into an intro/recap/outro never get immediately undone by auto-skip.
+    let auto_skipped: Stored<HashSet<usize>> = stored(HashSet::new());
+    let segments_stored: Stored<Vec<Segment>> = stored(resolved.segments.clone());
     // The `<video>` of the web, once it is in the page (`player/web.rs`).
     #[cfg(target_arch = "wasm32")]
     let web_video = stored(None::<Rc<crate::player::web::WebVideo>>);
     // To a place in the stream (ms), on what plays it.
-    let seek_to = move |ms: f64| match cast_engine.with(|engine| engine.clone()) {
+    let raw_seek_to = move |ms: f64| match cast_engine.with(|engine| engine.clone()) {
         Some(engine) => engine.seek(ms),
         #[cfg(target_arch = "wasm32")]
         None => {
@@ -498,6 +862,12 @@ fn playback(
         }
         #[cfg(not(target_arch = "wasm32"))]
         None => video_ref.command("seek", json!({ "ms": ms })),
+    };
+    let seek_to = move |ms: f64| {
+        segments_stored.with(|segs| {
+            auto_skipped.with(|skipped| mark_segments_containing(segs, ms, skipped));
+        });
+        raw_seek_to(ms);
     };
     // Where it is, for when it goes on elsewhere, and for the report as it stops.
     {
@@ -596,6 +966,11 @@ fn playback(
         _ => item.title.clone(),
     };
 
+    let is_episode = item.media_type == MediaType::Episode;
+    let item_id_for_state = item.id;
+    let attempt_id_for_state = request.attempt_id;
+    let resolved_source_id = resolved.source_id;
+    let active_source_for_eof = active_source.clone();
     // How it plays, from ExoPlayer's snapshot, the web's `<video>` or the Chromecast's.
     let live_retries = stored(0u32);
     // A channel whose picture stands still (its clock does not move while it plays): when, and
@@ -619,7 +994,7 @@ fn playback(
                     && (error.contains("audio/eac3") || error.contains("audio/ac3"));
                 if dolby && !crate::capabilities::DOLBY_FAILED.swap(true, std::sync::atomic::Ordering::Relaxed) {
                     log::error!("this device fails on Dolby audio, asking for it transcoded: {error}");
-                    start(resume());
+                    start_internal(resume());
                     return;
                 }
                 // A channel that stops is started again (the server ends a stream when its
@@ -627,14 +1002,30 @@ fn playback(
                 if live && live_retries.with(|retries| *retries) < LIVE_RETRIES {
                     live_retries.with(|retries| *retries += 1);
                     log::error!("live channel stopped, starting it again: {error}");
-                    start(request.clone());
+                    start_internal(request.clone());
                     return;
                 }
                 // The file as it is, which the player could not play (a codec, a container, a
                 // decoder that gave up): asked again, once, as a stream the server makes of it.
                 if direct && !live && !request.transcode {
                     log::error!("the player failed on the file, asking for it transcoded: {error}");
-                    start(Request { transcode: true, ..resume() });
+                    start_internal(Request { transcode: true, ..resume() });
+                    return;
+                }
+                if !live
+                    && let Some(next) = try_failover(
+                        attempt_id_for_state,
+                        item_id_for_state,
+                        Some(resolved_source_id),
+                        position.get_untracked() * 1000.0,
+                        paused.get_untracked(),
+                        false,
+                    )
+                {
+                    log::warn!("playback error ({error}); failing over to {} ({}/{})", next.source.name, next.attempt, next.max_attempts);
+                    let pref_audio = explicit_audio_lang.with(|l| l.clone());
+                    let pref_sub = explicit_subtitle_pref.with(|s| s.clone());
+                    start_failover(&request, next, pref_audio, pref_sub);
                     return;
                 }
                 failed.set(Some(error.to_owned()));
@@ -649,6 +1040,9 @@ fn playback(
             }
             if number("duration") > 0.0 {
                 duration.set(number("duration") / 1000.0);
+            }
+            if state.get("buffered").is_some() {
+                buffered.set(buffered_seconds_from_snapshot(state));
             }
             buffering.set(flag("buffering"));
             // A channel that stands still for a while is started again, as one that fails.
@@ -665,7 +1059,7 @@ fn playback(
                     if live_retries.with(|retries| *retries) < LIVE_RETRIES {
                         live_retries.with(|retries| *retries += 1);
                         log::error!("live channel stands still, starting it again");
-                        start(request.clone());
+                        start_internal(request.clone());
                         return;
                     }
                 }
@@ -676,14 +1070,36 @@ fn playback(
                 report(Stage::Start);
                 show_controls();
             }
+            // Auto-skip configured segments once per playback, never racing Up Next on episode outros.
+            if !live && started.get_untracked() && !seeking.get_untracked() && !ended.get_untracked() {
+                let at_ms = position.get_untracked() * 1000.0;
+                let current_settings = untracked(crate::settings::settings);
+                let next_episode_state = untracked(|| next.get()).map(|ep| ep.is_some());
+                let found = segments_stored.with(|segs| {
+                    auto_skipped.with(|skipped| {
+                        find_auto_skip_segment(segs, at_ms, &current_settings, skipped, is_episode, next_episode_state)
+                    })
+                });
+                if let Some((idx, kind, end_ms)) = found {
+                    auto_skipped.with(|set| {
+                        set.insert(idx);
+                    });
+                    raw_seek_to(end_ms);
+                    position.set(end_ms / 1000.0);
+                    show_toast(skipped_toast_label(kind).to_owned());
+                }
+            }
             if flag("ended") && !ended.get_untracked() {
                 ended.set(true);
                 // A channel does not end: its stream did, and it is started again.
                 if live {
-                    start(request.clone());
+                    start_internal(request.clone());
                     return;
                 }
-                // The next episode of a show, else the player closes.
+                if let (Some(series_id), Some(source)) = (series_id, active_source_for_eof.as_ref()) {
+                    failover::remember_binge_signature(series_id, source);
+                }
+                // The next episode of a show, else the player closes. Never fail over on EOF.
                 match untracked(|| next.get()).flatten() {
                     Some(episode) => play(episode),
                     None => stop(),
@@ -695,7 +1111,13 @@ fn playback(
     // read four times a second as ExoPlayer's snapshot is.
     #[cfg(target_arch = "wasm32")]
     if cast_engine.with(|engine| engine.is_none()) {
-        let (url, hls, tracks, shown) = (resolved.url.clone(), resolved.is_playlist_for_browser(live), resolved.subtitle_tracks.clone(), subtitle.get_untracked());
+        let (url, hls, tracks, shown, web_start_paused) = (
+            resolved.url.clone(),
+            resolved.is_playlist_for_browser(live),
+            resolved.subtitle_tracks.clone(),
+            subtitle.get_untracked(),
+            request.start_paused,
+        );
         let on_state = on_state.clone();
         let closing: Rc<std::cell::RefCell<Option<Rc<crate::player::web::WebVideo>>>> = Rc::default();
         let closing_at_end = closing.clone();
@@ -711,7 +1133,7 @@ fn playback(
                 log::error!("the player's view is not in the page");
                 return;
             };
-            video.load(url.clone(), hls, start_ms, &tracks, shown);
+            video.load(url.clone(), hls, start_ms, &tracks, shown, web_start_paused);
             let video = Rc::new(video);
             video.on_cues(move |text| cues.set(text));
             *closing.borrow_mut() = Some(video.clone());
@@ -730,6 +1152,7 @@ fn playback(
             }
             on_state(&json!({
                 "position": now.position_ms,
+                "buffered": now.buffered_ms,
                 "duration": now.duration_ms,
                 "ready": now.ready,
                 "buffering": !now.ready && !now.ended && !now.paused && now.error.is_none(),
@@ -777,12 +1200,17 @@ fn playback(
             language: track.language.clone(),
             url: track.url.clone(),
         }).collect();
-        engine.load(resolved.url.clone(), resolved.is_playlist(), start_ms, subtitles, subtitle.get_untracked());
+        engine.load(resolved.url.clone(), resolved.is_playlist(), start_ms, subtitles, subtitle.get_untracked(), !request.start_paused);
         let poll = engine.clone();
         let on_state = on_state.clone();
+        let cast_pause_synced = std::cell::Cell::new(!request.start_paused);
         poll_while_live(Duration::from_millis(500), move || {
             let now = poll.snapshot();
             let ready = now.playing || (now.duration_ms > 0.0 && !now.ended);
+            if now.playing && paused.get_untracked() && !cast_pause_synced.get() {
+                cast_pause_synced.set(true);
+                poll.set_paused(true);
+            }
             on_state(&json!({
                 "position": now.position_ms,
                 "duration": now.duration_ms,
@@ -819,6 +1247,7 @@ fn playback(
                 "j" | "J" => seek_by(-10.0),
                 "l" | "L" => seek_by(10.0),
                 "m" | "M" => muted.update(|muted| *muted = !*muted),
+                "i" | "I" => stats_open.update(|open| *open = !*open),
                 "n" | "N" => {
                     if let Some(episode) = untracked(|| next_for_key.get()).flatten() {
                         play(episode);
@@ -1064,6 +1493,43 @@ fn playback(
             },
         ))
         .child(when(move || buffering.get() && failed.get().is_none(), || view().absolute().inset_0().items_center().justify_center().child(ui::spinner())))
+        // Compact "Stats for Nerds" HUD when enabled.
+        .child(when(
+            move || stats_open.get(),
+            {
+                let resolved = resolved.clone();
+                let is_casting = casting.is_some();
+                move || stats_hud(resolved.clone(), engine_decision, is_casting, position, buffered)
+            },
+        ))
+        // Unobtrusive toast banner for failover / auto-skip feedback.
+        .child(when(
+            move || toast.with(Option::is_some),
+            move || {
+                view()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .pt_safe_area_plus(px(76.0))
+                    .items_center()
+                    .child(
+                        view()
+                            .px_4()
+                            .py_2()
+                            .rounded_full()
+                            .bg(glass())
+                            .border_1()
+                            .border_color(theme().border)
+                            .child(
+                                text(move || SharedString::from(toast.get().unwrap_or_default()))
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme().foreground),
+                            ),
+                    )
+            },
+        ))
         // The controls: the title and a way out above, playing and the time below.
         .child(when(
             move || controls.get(),
@@ -1157,7 +1623,7 @@ fn playback(
                                     .child(text("LIVE").text_sm().font_weight(FontWeight::BOLD).text_color(theme().foreground))
                                     .into_element()
                             } else {
-                                seek_bar(position, duration, seeking, seek_to, seek_stop, show_controls).into_element()
+                                seek_bar(position, duration, buffered, seeking, seek_to, seek_stop, show_controls).into_element()
                             }),
                     )
             },
@@ -1221,7 +1687,7 @@ fn playback(
             }
             view().gap_3().child(tracks).child(subtitle_adjustments(delay, can_sync.clone())).into_element()
         }))
-        .child(options_sheet(options_open, rate, item.clone(), resolved.source_id, resume.clone()))
+        .child(options_sheet(options_open, stats_open, rate, item.clone(), resolved.source_id, resume.clone()))
 }
 
 /// Under the subtitles to pick: their size (the setting, as Settings has it) and their sync (this
@@ -1290,6 +1756,7 @@ fn poll_while_live(period: Duration, f: impl Fn() + 'static) {
 fn seek_bar(
     position: Signal<f64>,
     duration: Signal<f64>,
+    buffered: Signal<f64>,
     seeking: Signal<bool>,
     seek_to: impl Fn(f64) + Copy + 'static,
     me: ElementRef,
@@ -1310,27 +1777,49 @@ fn seek_bar(
                         .focus_visible(|s| s.bg(theme().foreground.opacity(0.2)))
                 })
                 .child(
-                    slider()
-                        .value(move || SliderValue::Single(position.get()))
-                        .min(0.0)
-                        .max(move || duration.get().max(1.0))
-                        .step(0.0)
-                        .accessibility_label("Position")
-                        .on_change(move |value: &SliderValue| {
-                            seeking.set(true);
-                            position.set(value.end());
-                            show_controls();
-                        })
-                        .on_change_end(move |value: &SliderValue| {
-                            seeking.set(false);
-                            seek_to(value.end() * 1000.0);
-                        })
-                        .h(px(28.0))
+                    view()
+                        .relative()
                         .justify_center()
-                        .track_style(|s| s.h(px(5.0)).rounded_full().bg(track()))
-                        .indicator_style(|s| s.h_full())
-                        .range_style(|s| s.rounded_full().bg(theme().foreground))
-                        .thumb_style(|s| s.size(px(14.0)).rounded_full().bg(theme().foreground)),
+                        .child(
+                            view()
+                                .absolute()
+                                .left_0()
+                                .right_0()
+                                .h(px(5.0))
+                                .rounded_full()
+                                .overflow_hidden()
+                                .bg(track())
+                                .child(
+                                    view()
+                                        .h_full()
+                                        .rounded_full()
+                                        .bg(theme().foreground.opacity(0.35))
+                                        .w(move || Length::from(nsh_core::geometry::Percentage(buffered_fraction(buffered.get(), duration.get()) as f32))),
+                                ),
+                        )
+                        .child(
+                            slider()
+                                .value(move || SliderValue::Single(position.get()))
+                                .min(0.0)
+                                .max(move || duration.get().max(1.0))
+                                .step(0.0)
+                                .accessibility_label("Position")
+                                .on_change(move |value: &SliderValue| {
+                                    seeking.set(true);
+                                    position.set(value.end());
+                                    show_controls();
+                                })
+                                .on_change_end(move |value: &SliderValue| {
+                                    seeking.set(false);
+                                    seek_to(value.end() * 1000.0);
+                                })
+                                .h(px(28.0))
+                                .justify_center()
+                                .track_style(|s| s.h(px(5.0)).rounded_full().bg(theme().background.opacity(0.0)))
+                                .indicator_style(|s| s.h_full())
+                                .range_style(|s| s.rounded_full().bg(theme().foreground))
+                                .thumb_style(|s| s.size(px(14.0)).rounded_full().bg(theme().foreground)),
+                        ),
                 ),
         )
         .child(
@@ -1414,8 +1903,16 @@ fn volume_control(volume: Signal<f64>, muted: Signal<bool>) -> impl IntoElement 
 
 /// Speed and version (Remux's options menu, besides the audio and the subtitles, which have
 /// buttons of their own). Another version plays from where this one is.
-fn options_sheet(open: Signal<bool>, rate: Signal<f64>, item: Media, playing: uuid::Uuid, resume: impl Fn() -> Request + Clone + 'static) -> impl IntoElement {
+fn options_sheet(
+    open: Signal<bool>,
+    stats_open: Signal<bool>,
+    rate: Signal<f64>,
+    item: Media,
+    playing: uuid::Uuid,
+    resume: impl Fn() -> Request + Clone + 'static,
+) -> impl IntoElement {
     let item_id = item.id;
+    let series_id = item.series_id;
     let chosen = element_ref();
     let versions = resource(move || open.get().then_some(()), move |(), _| async move {
         server().media_sources(item_id).await.map_err(|error| error.to_string())
@@ -1440,6 +1937,11 @@ fn options_sheet(open: Signal<bool>, rate: Signal<f64>, item: Media, playing: uu
                     })
                     .collect(),
             ))
+            .child(ui::menu_group(vec![ui::switch_row(
+                "Stats for Nerds",
+                move || stats_open.get(),
+                move |on| stats_open.set(on),
+            )]))
             .child(dynamic(move || {
                 let list = versions.get().unwrap_or_default();
                 if list.len() < 2 {
@@ -1458,12 +1960,17 @@ fn options_sheet(open: Signal<bool>, rate: Signal<f64>, item: Media, playing: uu
                                 ui::menu_choice_checked(title, detail, on, move || {
                                     open.set(false);
                                     if !on {
+                                        cancel_failover();
+                                        if let Some(series_id) = series_id {
+                                            failover::remember_binge_signature(series_id, &source);
+                                        }
                                         // The subtitle goes along (Remux); the audio is the version's own.
                                         let mut next = resume();
                                         next.source = Some(source.clone());
                                         next.audio = None;
                                         next.burned = None;
-                                        start(next);
+                                        next.transcode = false;
+                                        start_internal(next);
                                     }
                                 })
                             })
@@ -1504,4 +2011,370 @@ fn cast_screen(item: &Media, device: crate::cast::Device) -> impl IntoElement {
         .child(backdrop.map(|url| image(url).absolute().inset_0().object_fit(ResizeMode::Cover).opacity(0.3)))
         .child(labeled_icon(Phosphor::ScreencastFill, "").size(px(48.0)).text_color(theme().foreground))
         .child(text(format!("Playing on {}", device.name)).text_lg().font_weight(FontWeight::SEMIBOLD).text_color(theme().foreground))
+}
+
+fn stats_engine_name(casting: bool) -> &'static str {
+    if casting {
+        "Chromecast"
+    } else if cfg!(target_arch = "wasm32") {
+        "Shaka"
+    } else if cfg!(any(target_os = "macos", target_os = "linux")) {
+        "mpv"
+    } else {
+        "ExoPlayer"
+    }
+}
+
+fn stats_hud(
+    resolved: Rc<ResolvedStream>,
+    decision: Option<EngineDecision>,
+    casting: bool,
+    position: Signal<f64>,
+    buffered: Signal<f64>,
+) -> impl IntoElement {
+    let engine = if casting {
+        "Chromecast"
+    } else if let Some(decision) = decision {
+        decision.engine.label()
+    } else {
+        stats_engine_name(false)
+    };
+    let decision_note = (!casting).then_some(decision).flatten().map(|d| {
+        if d.drop_dv_fel {
+            format!("{} · FEL drop", d.reason)
+        } else {
+            d.reason.to_owned()
+        }
+    });
+    let method = match resolved.method {
+        crate::sdks::PlayMethod::DirectPlay => "Direct Play".to_owned(),
+        crate::sdks::PlayMethod::DirectStream => "Direct Stream".to_owned(),
+        crate::sdks::PlayMethod::Transcode => {
+            if resolved.transcoding_reasons.is_empty() {
+                "Transcode".to_owned()
+            } else {
+                format!("Transcode ({})", resolved.transcoding_reasons.join(", "))
+            }
+        }
+    };
+    let mut container_parts = Vec::new();
+    if let Some(container) = &resolved.container {
+        container_parts.push(container.to_string().to_ascii_uppercase());
+    }
+    if let Some(bps) = resolved.bitrate.filter(|&b| b > 0) {
+        if bps >= 1_000_000 {
+            container_parts.push(format!("{:.1} Mbps", bps as f64 / 1_000_000.0));
+        } else {
+            container_parts.push(format!("{} Kbps", (bps + 500) / 1_000));
+        }
+    }
+    let container_line = (!container_parts.is_empty()).then(|| container_parts.join(" · "));
+    let stat_line = |label: String| text(label).text_xs().text_color(theme().foreground);
+
+    view()
+        .absolute()
+        .top_0()
+        .left(px(16.0))
+        .pt_safe_area_plus(px(72.0))
+        .child(
+            view()
+                .max_w(px(340.0))
+                .p_3()
+                .gap_1()
+                .rounded_xl()
+                .bg(glass())
+                .border_1()
+                .border_color(theme().border)
+                .child(text(format!("{engine} · {method}")).text_xs().font_weight(FontWeight::SEMIBOLD).text_color(theme().foreground))
+                .child(decision_note.map(|note| text(note).text_xs().text_color(theme().muted_foreground)))
+                .child(resolved.video_summary.as_ref().map(|v| stat_line(format!("Video: {v}"))))
+                .child(resolved.audio_summary.as_ref().map(|a| stat_line(format!("Audio: {a}"))))
+                .child(container_line.map(|c| stat_line(format!("Stream: {c}"))))
+                .child(
+                    text(move || SharedString::from(format!("Buffer: +{:.1}s", (buffered.get() - position.get()).max(0.0))))
+                        .text_xs()
+                        .tabular_nums()
+                        .text_color(theme().muted_foreground),
+                ),
+        )
+}
+
+fn should_auto_skip(kind: SegmentKind, settings: &crate::settings::Settings) -> bool {
+    match kind {
+        SegmentKind::Intro => settings.auto_skip_intro,
+        SegmentKind::Recap => settings.auto_skip_recap,
+        SegmentKind::Outro => settings.auto_skip_outro,
+        SegmentKind::Commercial => settings.auto_skip_commercial,
+        SegmentKind::Preview => false,
+    }
+}
+
+fn mark_segments_containing(segments: &[Segment], target_ms: f64, skipped: &mut HashSet<usize>) {
+    for (idx, seg) in segments.iter().enumerate() {
+        if target_ms >= seg.start_ms && target_ms < seg.end_ms {
+            skipped.insert(idx);
+        }
+    }
+}
+
+/// Finds an eligible segment to auto-skip at `at_ms`.
+/// `next_episode_state`: `None` = lookup still pending, `Some(true)` = next episode exists,
+/// `Some(false)` = lookup finished with no next episode. Episode outros only auto-skip when
+/// `next_episode_state == Some(false)` so auto-skip never races "Up next".
+fn find_auto_skip_segment(
+    segments: &[Segment],
+    at_ms: f64,
+    settings: &crate::settings::Settings,
+    skipped: &HashSet<usize>,
+    is_episode: bool,
+    next_episode_state: Option<bool>,
+) -> Option<(usize, SegmentKind, f64)> {
+    segments.iter().enumerate().find_map(|(idx, seg)| {
+        if skipped.contains(&idx) || !should_auto_skip(seg.kind, settings) {
+            return None;
+        }
+        if is_episode && seg.kind == SegmentKind::Outro && next_episode_state != Some(false) {
+            return None;
+        }
+        if at_ms >= seg.start_ms && at_ms < seg.end_ms - 1000.0 {
+            Some((idx, seg.kind, seg.end_ms))
+        } else {
+            None
+        }
+    })
+}
+
+fn skipped_toast_label(kind: SegmentKind) -> &'static str {
+    match kind {
+        SegmentKind::Intro => "Skipped intro",
+        SegmentKind::Recap => "Skipped recap",
+        SegmentKind::Outro => "Skipped credits",
+        SegmentKind::Commercial => "Skipped ad",
+        SegmentKind::Preview => "Skipped preview",
+    }
+}
+
+fn buffered_seconds_from_snapshot(state: &serde_json::Value) -> f64 {
+    state.get("buffered").and_then(serde_json::Value::as_f64).unwrap_or(0.0).max(0.0) / 1000.0
+}
+
+fn buffered_fraction(buffered_s: f64, duration_s: f64) -> f64 {
+    if duration_s <= 0.0 || !buffered_s.is_finite() || !duration_s.is_finite() {
+        return 0.0;
+    }
+    (buffered_s / duration_s).clamp(0.0, 1.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::media::MediaStream;
+
+    #[test]
+    fn buffered_snapshot_parser_computes_clamped_fraction() {
+        let snap = json!({ "buffered": 45_000.0 });
+        let secs = buffered_seconds_from_snapshot(&snap);
+        assert!((secs - 45.0).abs() < 1e-6, "expected 45.0s, got {secs}");
+        assert!((buffered_fraction(secs, 90.0) - 0.5).abs() < 1e-6);
+        assert!((buffered_fraction(120.0, 90.0) - 1.0).abs() < 1e-6);
+        assert!((buffered_fraction(-5.0, 90.0) - 0.0).abs() < 1e-6);
+        assert!((buffered_fraction(10.0, 0.0) - 0.0).abs() < 1e-6);
+        assert!((buffered_seconds_from_snapshot(&json!({})) - 0.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn auto_skip_respects_settings_per_segment_kind() {
+        let mut settings = crate::settings::Settings::default();
+        assert!(!should_auto_skip(SegmentKind::Intro, &settings));
+        assert!(!should_auto_skip(SegmentKind::Recap, &settings));
+        assert!(!should_auto_skip(SegmentKind::Outro, &settings));
+        assert!(!should_auto_skip(SegmentKind::Commercial, &settings));
+        assert!(!should_auto_skip(SegmentKind::Preview, &settings));
+
+        settings.auto_skip_intro = true;
+        settings.auto_skip_commercial = true;
+        assert!(should_auto_skip(SegmentKind::Intro, &settings));
+        assert!(!should_auto_skip(SegmentKind::Recap, &settings));
+        assert!(should_auto_skip(SegmentKind::Commercial, &settings));
+        assert_eq!(skipped_toast_label(SegmentKind::Intro), "Skipped intro");
+        assert_eq!(skipped_toast_label(SegmentKind::Outro), "Skipped credits");
+    }
+
+    #[test]
+    fn series_track_memory_matches_audio_and_subtitle_by_language() {
+        let source = MediaSource {
+            id: uuid::Uuid::new_v4(),
+            name: "Ep2".to_owned(),
+            media_streams: vec![
+                MediaStream {
+                    index: 1,
+                    title: None,
+                    display_title: None,
+                    type_: MediaStreamType::Audio,
+                    bit_rate: None,
+                    dv_profile: None,
+                    width: None,
+                    height: None,
+                    codec: Some("aac".to_owned()),
+                    video_range: None,
+                    video_range_type: None,
+                    hdr10_plus: false,
+                    channels: Some(2),
+                    channel_layout: None,
+                    audio_spatial_format: None,
+                    language: Some("eng".to_owned()),
+                    is_default: true,
+                    is_forced: false,
+                    is_hearing_impaired: false,
+                    is_original: false,
+                },
+                MediaStream {
+                    index: 2,
+                    title: None,
+                    display_title: None,
+                    type_: MediaStreamType::Audio,
+                    bit_rate: None,
+                    dv_profile: None,
+                    width: None,
+                    height: None,
+                    codec: Some("aac".to_owned()),
+                    video_range: None,
+                    video_range_type: None,
+                    hdr10_plus: false,
+                    channels: Some(2),
+                    channel_layout: None,
+                    audio_spatial_format: None,
+                    language: Some("jpn".to_owned()),
+                    is_default: false,
+                    is_forced: false,
+                    is_hearing_impaired: false,
+                    is_original: true,
+                },
+            ],
+            size: None,
+            bitrate: None,
+            container: Some("mkv".to_owned()),
+            supports_direct_play: true,
+            transcoding_reasons: vec![],
+            probe_unverified: false,
+            required_http_headers: vec![],
+        };
+        assert_eq!(match_audio_stream_by_language(&source, "JPN"), Some(2));
+        assert_eq!(match_audio_stream_by_language(&source, "fra"), None);
+
+        let subs = vec![
+            SubtitleTrack { index: 3, label: "English PGS".into(), language: Some("eng".into()), url: String::new(), burned: true, codec: "pgs".into() },
+            SubtitleTrack { index: 4, label: "English SRT".into(), language: Some("eng".into()), url: "http://sub".into(), burned: false, codec: "srt".into() },
+        ];
+        // Strictly selects non-burned tracks; returns None if only burned track matches.
+        assert_eq!(match_non_burned_subtitle_by_language(&subs, "ENG"), Some(4));
+        assert_eq!(match_non_burned_subtitle_by_language(&subs[..1], "ENG"), None);
+        assert_eq!(match_non_burned_subtitle_by_language(&subs, "spa"), None);
+
+        let series_id = uuid::Uuid::new_v4();
+        remember_series_audio(series_id, Some("jpn".to_owned()));
+        remember_series_subtitle_lang(series_id, Some("eng".to_owned()));
+        let recalled = recalled_series_tracks(series_id).unwrap();
+        assert_eq!(recalled.audio_lang.as_deref(), Some("jpn"));
+        assert_eq!(recalled.sub_lang, Some(Some("eng".to_owned())));
+        // Unlabeled subtitle pick must NOT overwrite preference with Off.
+        remember_series_subtitle_lang(series_id, None);
+        assert_eq!(recalled_series_tracks(series_id).unwrap().sub_lang, Some(Some("eng".to_owned())));
+        // Explicit Off DOES record Some(None).
+        remember_series_subtitle_off(series_id);
+        assert_eq!(recalled_series_tracks(series_id).unwrap().sub_lang, Some(None));
+    }
+
+    #[test]
+    fn playback_intent_token_invalidates_older_tickets() {
+        let t1 = begin_playback_intent();
+        assert!(is_playback_intent_current(t1));
+        let t2 = begin_playback_intent();
+        assert!(!is_playback_intent_current(t1));
+        assert!(is_playback_intent_current(t2));
+        let t3 = invalidate_playback_intent();
+        assert!(!is_playback_intent_current(t2));
+        assert!(is_playback_intent_current(t3));
+    }
+
+    #[test]
+    fn claimed_attempt_id_prevents_double_failover_advance() {
+        let item_id = uuid::Uuid::new_v4();
+        let make_src = |name: &str| MediaSource {
+            id: uuid::Uuid::new_v4(),
+            name: name.to_owned(),
+            media_streams: vec![],
+            size: None,
+            bitrate: None,
+            container: None,
+            supports_direct_play: true,
+            transcoding_reasons: vec![],
+            probe_unverified: false,
+            required_http_headers: vec![],
+        };
+        let (s0, s1, s2) = (make_src("s0"), make_src("s1"), make_src("s2"));
+        {
+            let mut slot = FAILOVER.lock().unwrap();
+            *slot = Some(FailoverSession::new(item_id, vec![s0.clone(), s1.clone(), s2.clone()], Some(s0.id), 4));
+        }
+
+        let attempt = next_attempt_id();
+        let first = try_failover_inner(attempt, item_id, Some(s0.id), 5_000.0, false, false, true);
+        assert_eq!(first.as_ref().map(|n| n.source.id), Some(s1.id));
+
+        // Second call for the SAME attempt_id must be rejected without consuming s2.
+        let duplicate = try_failover_inner(attempt, item_id, Some(s0.id), 5_000.0, false, false, true);
+        assert!(duplicate.is_none());
+
+        // A distinct subsequent attempt_id can advance to s2.
+        let next_attempt = next_attempt_id();
+        let second = try_failover_inner(next_attempt, item_id, Some(s1.id), 5_000.0, false, false, true);
+        assert_eq!(second.as_ref().map(|n| n.source.id), Some(s2.id));
+
+        cancel_failover();
+    }
+
+    #[test]
+    fn manual_seek_into_segment_and_pending_outro_suppress_auto_skip() {
+        let segments = vec![
+            Segment { kind: SegmentKind::Intro, start_ms: 10_000.0, end_ms: 40_000.0 },
+            Segment { kind: SegmentKind::Outro, start_ms: 100_000.0, end_ms: 130_000.0 },
+        ];
+        let mut settings = crate::settings::Settings::default();
+        settings.auto_skip_intro = true;
+        settings.auto_skip_outro = true;
+        let mut skipped = HashSet::new();
+
+        // Normal playback into intro triggers auto-skip.
+        assert_eq!(
+            find_auto_skip_segment(&segments, 15_000.0, &settings, &skipped, true, Some(true)),
+            Some((0, SegmentKind::Intro, 40_000.0))
+        );
+
+        // Manual seek directly into intro marks it skipped so auto-skip won't undo the seek.
+        mark_segments_containing(&segments, 20_000.0, &mut skipped);
+        assert_eq!(
+            find_auto_skip_segment(&segments, 20_000.0, &settings, &skipped, true, Some(true)),
+            None
+        );
+
+        // Episode outro does NOT auto-skip while next-episode lookup is pending (None) or present (Some(true)).
+        assert_eq!(
+            find_auto_skip_segment(&segments, 105_000.0, &settings, &skipped, true, None),
+            None
+        );
+        assert_eq!(
+            find_auto_skip_segment(&segments, 105_000.0, &settings, &skipped, true, Some(true)),
+            None
+        );
+        // Final episode (lookup finished with None -> Some(false)) and movies DO auto-skip outro.
+        assert_eq!(
+            find_auto_skip_segment(&segments, 105_000.0, &settings, &skipped, true, Some(false)),
+            Some((1, SegmentKind::Outro, 130_000.0))
+        );
+        assert_eq!(
+            find_auto_skip_segment(&segments, 105_000.0, &settings, &skipped, false, None),
+            Some((1, SegmentKind::Outro, 130_000.0))
+        );
+    }
 }

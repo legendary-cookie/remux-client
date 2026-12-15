@@ -45,8 +45,11 @@ pub struct Settings {
     pub max_bitrate_mbps: Option<u32>,
     /// Show the playback diagnostics / stats overlay.
     pub stats_overlay: bool,
-    /// Custom HTTP headers to send with stream requests.
+    /// Custom HTTP headers to send with API requests to [`Self::custom_headers_origin`].
     pub custom_headers: Vec<(String, String)>,
+    /// Normalized `"scheme://host:port"` origin that [`Self::custom_headers`] are bound to.
+    #[serde(default)]
+    pub custom_headers_origin: Option<String>,
 }
 
 impl Default for Settings {
@@ -68,6 +71,7 @@ impl Default for Settings {
             max_bitrate_mbps: None,
             stats_overlay: false,
             custom_headers: Vec::new(),
+            custom_headers_origin: None,
         }
     }
 }
@@ -278,6 +282,7 @@ mod tests {
         assert_eq!(settings.max_bitrate_mbps, None);
         assert!(!settings.stats_overlay);
         assert!(settings.custom_headers.is_empty());
+        assert_eq!(settings.custom_headers_origin, None);
 
         // Explicit false overrides default_true, and full round-trip preserves values.
         let mut custom = Settings::default();
@@ -286,6 +291,7 @@ mod tests {
         custom.auto_play_best = true;
         custom.max_bitrate_mbps = Some(40);
         custom.custom_headers = vec![("X-Custom".to_owned(), "1".to_owned())];
+        custom.custom_headers_origin = Some("https://media.example:443".to_owned());
         let json = serde_json::to_string(&custom).unwrap();
         let round_tripped: Settings = serde_json::from_str(&json).unwrap();
         assert_eq!(round_tripped, custom);

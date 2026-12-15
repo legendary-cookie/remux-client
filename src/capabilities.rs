@@ -371,18 +371,30 @@ impl Capabilities {
             ..Default::default()
         });
 
+        let max_bitrate = i64::from(effective_max_bitrate(crate::settings::settings().max_bitrate_mbps));
         sdks::DeviceProfile {
             name: Some(self.user_agent.clone()),
             // A browser on a good connection plays what the server has; the viewer can ask for
             // less. Too low a limit turns every large remux into a transcode.
-            max_streaming_bitrate: Some(120_000_000),
-            max_static_bitrate: Some(120_000_000),
+            max_streaming_bitrate: Some(max_bitrate),
+            max_static_bitrate: Some(max_bitrate),
             direct_play_profiles,
             subtitle_profiles: self.subtitle_profiles(embedded_text),
             transcoding_profiles,
             codec_profiles,
             ..Default::default()
         }
+    }
+}
+
+/// Maximum streaming/static bitrate (bits/s) sent in the device profile. Defaults to 120 Mbps
+/// when unset; clamps user caps into `[1, 120]` Mbps.
+pub fn effective_max_bitrate(setting_mbps: Option<u32>) -> i32 {
+    const MIN_BPS: i64 = 1_000_000;
+    const MAX_BPS: i64 = 120_000_000;
+    match setting_mbps {
+        None => MAX_BPS as i32,
+        Some(mbps) => (i64::from(mbps) * 1_000_000).clamp(MIN_BPS, MAX_BPS) as i32,
     }
 }
 
@@ -594,6 +606,19 @@ pub fn display_hdr() -> DisplayHdr {
         hdr.av1_max = size(8);
     }
     hdr
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn effective_max_bitrate_defaults_and_clamps() {
+        assert_eq!(effective_max_bitrate(None), 120_000_000);
+        assert_eq!(effective_max_bitrate(Some(40)), 40_000_000);
+        assert_eq!(effective_max_bitrate(Some(0)), 1_000_000);
+        assert_eq!(effective_max_bitrate(Some(500)), 120_000_000);
+    }
 }
 
 #[cfg(target_arch = "wasm32")]

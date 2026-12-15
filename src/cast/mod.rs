@@ -215,9 +215,9 @@ impl CastEngine {
         let _ = self.commands.send(command);
     }
 
-    pub fn load(&self, url: String, hls: bool, start_ms: f64, subtitles: Vec<Subtitle>, active_subtitle: Option<i64>) {
+    pub fn load(&self, url: String, hls: bool, start_ms: f64, subtitles: Vec<Subtitle>, active_subtitle: Option<i64>, autoplay: bool) {
         let content_type = if hls { "application/x-mpegURL" } else { "video/mp4" };
-        self.send(Command::Load { url, content_type: content_type.to_string(), start_ms, subtitles, active_subtitle });
+        self.send(Command::Load { url, content_type: content_type.to_string(), start_ms, subtitles, active_subtitle, autoplay });
     }
 
     pub fn set_paused(&self, paused: bool) {
@@ -255,7 +255,7 @@ impl CastEngine {
     pub fn connect(_device: &Device) -> Self {
         Self {}
     }
-    pub fn load(&self, _url: String, _hls: bool, _start_ms: f64, _subtitles: Vec<Subtitle>, _active_subtitle: Option<i64>) {}
+    pub fn load(&self, _url: String, _hls: bool, _start_ms: f64, _subtitles: Vec<Subtitle>, _active_subtitle: Option<i64>, _autoplay: bool) {}
     pub fn set_paused(&self, _paused: bool) {}
     pub fn seek(&self, _ms: f64) {}
     pub fn set_subtitle(&self, _index: Option<i64>) {}

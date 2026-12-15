@@ -26,7 +26,7 @@ pub struct Subtitle {
 }
 
 pub enum Command {
-    Load { url: String, content_type: String, start_ms: f64, subtitles: Vec<Subtitle>, active_subtitle: Option<i64> },
+    Load { url: String, content_type: String, start_ms: f64, subtitles: Vec<Subtitle>, active_subtitle: Option<i64>, autoplay: bool },
     Pause(bool),
     Seek(f64),
     Volume { level: f64, muted: bool },
@@ -85,6 +85,7 @@ struct Loading {
     start_ms: f64,
     subtitles: Vec<Subtitle>,
     active_subtitle: Option<i64>,
+    autoplay: bool,
 }
 
 pub fn run(host: IpAddr, port: u16, commands: Receiver<Command>, shared: Arc<Mutex<Status>>) {
@@ -135,8 +136,8 @@ fn session(
                     }
                     return Ok(());
                 }
-                Command::Load { url, content_type, start_ms, subtitles, active_subtitle } => {
-                    let loading = Loading { url, content_type, start_ms, subtitles, active_subtitle };
+                Command::Load { url, content_type, start_ms, subtitles, active_subtitle, autoplay } => {
+                    let loading = Loading { url, content_type, start_ms, subtitles, active_subtitle, autoplay };
                     media_session = None;
                     {
                         let mut status = shared.lock().unwrap();
@@ -300,7 +301,7 @@ fn send_load(link: &mut Link, transport: &str, session_id: &str, load: &Loading,
             "requestId": request,
             "sessionId": session_id,
             "media": media,
-            "autoplay": true,
+            "autoplay": load.autoplay,
             "currentTime": load.start_ms / 1000.0,
             "activeTrackIds": active,
         }),

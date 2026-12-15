@@ -3,7 +3,8 @@
 
 #![allow(dead_code)]
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::{LazyLock, Mutex};
 
 use uuid::Uuid;
 
@@ -185,6 +186,30 @@ pub fn best_binge_match(sig: &BingeSignature, sources: &[MediaSource]) -> Option
         }
     }
     best.map(|(idx, _)| idx)
+}
+
+static BINGE_SIGNATURES: LazyLock<Mutex<HashMap<Uuid, BingeSignature>>> = LazyLock::new(Default::default);
+
+/// Remembers the chosen version signature for `series_id` so subsequent episodes prefer a matching
+/// version.
+pub fn remember_binge_signature(series_id: Uuid, source: &MediaSource) {
+    if let Ok(mut map) = BINGE_SIGNATURES.lock() {
+        map.insert(series_id, BingeSignature::from_source(source));
+    }
+}
+
+/// Selects the best binge-matched source for `series_id` if a signature was remembered, falling
+/// back to the first source in `sources`.
+pub fn pick_binge_source(series_id: Option<Uuid>, sources: &[MediaSource]) -> Option<MediaSource> {
+    if let Some(series_id) = series_id {
+        let sig = BINGE_SIGNATURES.lock().ok().and_then(|map| map.get(&series_id).cloned());
+        if let Some(sig) = sig
+            && let Some(idx) = best_binge_match(&sig, sources)
+        {
+            return sources.get(idx).cloned();
+        }
+    }
+    sources.first().cloned()
 }
 
 #[cfg(test)]

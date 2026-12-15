@@ -21,6 +21,9 @@ enum Page {
     Password,
     Libraries,
     Playback,
+    AutoSkip,
+    MaxBitrate,
+    CustomHeaders,
     Languages,
     SubtitleMode,
     SubtitleLanguage,
@@ -43,6 +46,9 @@ impl Page {
             Page::Password => "Password",
             Page::Libraries => "Library order",
             Page::Playback => "Playback",
+            Page::AutoSkip => "Auto-skip segments",
+            Page::MaxBitrate => "Max bitrate",
+            Page::CustomHeaders => "Custom HTTP headers",
             Page::Languages => "Audio & subtitles",
             Page::SubtitleMode => "Subtitles",
             Page::SubtitleLanguage => "Subtitle language",
@@ -121,6 +127,9 @@ fn page_of(page: Page) -> AnyElement {
             Page::Password => password_page().into_element(),
             Page::Libraries => libraries_page().into_element(),
             Page::Playback => playback_page().into_element(),
+            Page::AutoSkip => auto_skip_page().into_element(),
+            Page::MaxBitrate => max_bitrate_page().into_element(),
+            Page::CustomHeaders => custom_headers_page().into_element(),
             Page::Languages => languages_page().into_element(),
             Page::SubtitleMode => subtitle_mode_page().into_element(),
             Page::SubtitleLanguage => language_page(Which::Subtitles).into_element(),
@@ -160,14 +169,20 @@ fn main_page() -> impl IntoElement {
             },
         ))
         .child(dynamic(move || {
-            let mut rows = vec![ui::menu_row(None, "Audio & subtitles", true, || go(Page::Languages))];
-            // Playback has what only a Remux server does something with (the HDR switch comes with
-            // the player).
-            if crate::account::is_remux() || crate::capabilities::display_hdr().screen_shows_hdr() || cfg!(target_os = "android") {
-                rows.push(ui::menu_row(None, "Playback", true, || go(Page::Playback)));
-            }
-            rows.push(ui::menu_row(None, "Library order", true, || go(Page::Libraries)));
-            rows.push(ui::menu_row(None, format!("Layout: {}", crate::settings::settings().layout.name()), true, || go(Page::Layout)));
+            let settings = crate::settings::settings();
+            let header_count = settings.custom_headers.len();
+            let headers_label = if header_count == 0 {
+                "Custom HTTP headers".to_owned()
+            } else {
+                format!("Custom HTTP headers ({header_count})")
+            };
+            let rows = vec![
+                ui::menu_row(None, "Audio & subtitles", true, || go(Page::Languages)),
+                ui::menu_row(None, "Playback", true, || go(Page::Playback)),
+                ui::menu_row(None, "Library order", true, || go(Page::Libraries)),
+                ui::menu_row(None, headers_label, true, || go(Page::CustomHeaders)),
+                ui::menu_row(None, format!("Layout: {}", settings.layout.name()), true, || go(Page::Layout)),
+            ];
             ui::menu_group(rows).into_element()
         }))
         // The other accounts of this device, and a way to sign in as one that is not there yet.
@@ -370,10 +385,64 @@ fn libraries_page() -> impl IntoElement {
         }))
 }
 
+fn auto_skip_summary(settings: &crate::settings::Settings) -> String {
+    let mut active = Vec::new();
+    if settings.auto_skip_intro {
+        active.push("Intro");
+    }
+    if settings.auto_skip_recap {
+        active.push("Recap");
+    }
+    if settings.auto_skip_outro {
+        active.push("Credits");
+    }
+    if settings.auto_skip_commercial {
+        active.push("Ads");
+    }
+    if active.is_empty() {
+        "Off".to_owned()
+    } else {
+        active.join(", ")
+    }
+}
+
+fn max_bitrate_label(mbps: Option<u32>) -> String {
+    match mbps {
+        None => "Auto".to_owned(),
+        Some(n) => format!("{n} Mbps"),
+    }
+}
+
 fn playback_page() -> impl IntoElement {
     let hdr = crate::capabilities::display_hdr();
     view()
         .gap_3()
+        .child(ui::menu_group(vec![
+            ui::switch_row(
+                "Auto-play best version",
+                || crate::settings::settings().auto_play_best,
+                |on| crate::settings::update(|settings| settings.auto_play_best = on),
+            ),
+            ui::switch_row(
+                "Automatic stream failover",
+                || crate::settings::settings().auto_failover,
+                |on| crate::settings::update(|settings| settings.auto_failover = on),
+            ),
+            ui::switch_row(
+                "Stats for Nerds",
+                || crate::settings::settings().stats_overlay,
+                |on| crate::settings::update(|settings| settings.stats_overlay = on),
+            ),
+        ]))
+        .child(ui::menu_note("Auto-play immediately starts the top-ranked (or binge-matched) version. Failover tries the next version in the queue if playback fails."))
+        .child(dynamic(|| {
+            let settings = crate::settings::settings();
+            ui::menu_group(vec![
+                ui::menu_row(None, format!("Auto-skip segments: {}", auto_skip_summary(&settings)), true, || go(Page::AutoSkip)),
+                ui::menu_row(None, format!("Max bitrate: {}", max_bitrate_label(settings.max_bitrate_mbps)), true, || go(Page::MaxBitrate)),
+            ])
+            .into_element()
+        }))
         // HDR as HDR, where the screen shows it.
         .child(hdr.screen_shows_hdr().then(|| {
             view()
@@ -447,6 +516,136 @@ fn playback_page() -> impl IntoElement {
             },
         ))
         .child(text(hdr.describe()).text_center().text_size(px(13.0)).text_color(theme().muted_foreground))
+}
+
+fn auto_skip_page() -> impl IntoElement {
+    view()
+        .gap_3()
+        .child(ui::menu_group(vec![
+            ui::switch_row(
+                "Skip intros",
+                || crate::settings::settings().auto_skip_intro,
+                |on| crate::settings::update(|settings| settings.auto_skip_intro = on),
+            ),
+            ui::switch_row(
+                "Skip recaps",
+                || crate::settings::settings().auto_skip_recap,
+                |on| crate::settings::update(|settings| settings.auto_skip_recap = on),
+            ),
+            ui::switch_row(
+                "Skip credits",
+                || crate::settings::settings().auto_skip_outro,
+                |on| crate::settings::update(|settings| settings.auto_skip_outro = on),
+            ),
+            ui::switch_row(
+                "Skip ads",
+                || crate::settings::settings().auto_skip_commercial,
+                |on| crate::settings::update(|settings| settings.auto_skip_commercial = on),
+            ),
+        ]))
+        .child(ui::menu_note("Automatically jumps past marked segments once per playback. Seeking back into a skipped segment will not skip it again."))
+}
+
+fn max_bitrate_page() -> impl IntoElement {
+    const OPTIONS: [Option<u32>; 7] = [None, Some(60), Some(40), Some(20), Some(12), Some(8), Some(4)];
+    view()
+        .gap_3()
+        .child(dynamic(|| {
+            let current = crate::settings::settings().max_bitrate_mbps;
+            ui::menu_group(
+                OPTIONS
+                    .into_iter()
+                    .map(|choice| {
+                        ui::menu_choice_checked(max_bitrate_label(choice), None, choice == current, move || {
+                            crate::settings::update(|settings| settings.max_bitrate_mbps = choice);
+                        })
+                    })
+                    .collect(),
+            )
+            .into_element()
+        }))
+        .child(ui::menu_note("Caps the maximum streaming bitrate requested from the server. Auto allows up to 120 Mbps for full-quality Direct Play."))
+}
+
+fn custom_headers_page() -> impl IntoElement {
+    let name = signal(String::new());
+    let value = signal(String::new());
+    let message = signal(None::<String>);
+    let (name_field, value_field) = (element_ref(), element_ref());
+    let add = move || {
+        let candidate = vec![(name.get_untracked(), value.get_untracked())];
+        let sanitized = crate::sdks::sanitize_custom_headers(&candidate);
+        let Some((clean_name, clean_value)) = sanitized.into_iter().next() else {
+            message.set(Some("Enter a valid RFC header name and value (auth and transport headers cannot be overridden).".to_owned()));
+            return;
+        };
+        let bound_origin = crate::sdks::normalize_origin(&server().address());
+        crate::settings::update(|settings| {
+            settings.custom_headers.retain(|(existing, _)| !existing.eq_ignore_ascii_case(&clean_name));
+            settings.custom_headers.push((clean_name, clean_value));
+            settings.custom_headers_origin = bound_origin;
+        });
+        name.set(String::new());
+        value.set(String::new());
+        message.set(None);
+    };
+    view()
+        .gap_3()
+        .child(ui::menu_note("Extra HTTP headers sent on API requests (for Cloudflare Access, Pangolin, or reverse proxies)."))
+        .child(ui::menu_note(move || {
+            let current = crate::settings::settings();
+            SharedString::from(match current.custom_headers_origin {
+                Some(origin) => format!("Bound to server origin: {origin}"),
+                None => match crate::sdks::normalize_origin(&server().address()) {
+                    Some(origin) => format!("Will bind to current server origin: {origin}"),
+                    None => "No bound server origin.".to_owned(),
+                },
+            })
+        }))
+        .child(dynamic(move || {
+            let headers = crate::settings::settings().custom_headers;
+            if headers.is_empty() {
+                return ui::menu_note("No custom headers configured.").into_element();
+            }
+            ui::menu_group(
+                headers
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, (k, v))| {
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .px_4()
+                            .py_2()
+                            .min_h(px(56.0))
+                            .child(
+                                view()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .child(text(k).number_of_lines(1).text_size(px(16.0)).font_weight(FontWeight::SEMIBOLD).text_color(theme().foreground))
+                                    .child(text(v).number_of_lines(1).text_size(px(13.0)).text_color(theme().muted_foreground)),
+                            )
+                            .child(ui::icon_button(Size::Regular, Phosphor::Trash, "Remove header", move || {
+                                crate::settings::update(|settings| {
+                                    if idx < settings.custom_headers.len() {
+                                        settings.custom_headers.remove(idx);
+                                    }
+                                    if settings.custom_headers.is_empty() {
+                                        settings.custom_headers_origin = None;
+                                    }
+                                });
+                            }))
+                            .into_element()
+                    })
+                    .collect(),
+            )
+            .into_element()
+        }))
+        .child(ui::field_then(FieldKind::Text, name, "Header name (e.g. CF-Access-Client-Id)", name_field, value_field))
+        .child(ui::field_named(FieldKind::Text, value, "Header value", move |_| add(), value_field))
+        .child(ui::text_button(Variant::Primary, Size::Regular, Phosphor::Plus, "Add header", add))
+        .child(outcome(message))
 }
 
 /// How a language is picked and saved: audio and subtitles by the three-letter code the files of a

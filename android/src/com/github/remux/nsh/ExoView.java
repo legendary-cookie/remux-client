@@ -224,6 +224,7 @@ public final class ExoView extends FrameLayout {
             if (p != null && loaded) {
                 long duration = p.getDuration() == C.TIME_UNSET ? 0 : p.getDuration();
                 json.put("position", p.getCurrentPosition());
+                json.put("buffered", p.getBufferedPosition());
                 json.put("duration", duration);
                 json.put("paused", !p.getPlayWhenReady());
                 json.put("ended", p.getPlaybackState() == Player.STATE_ENDED);

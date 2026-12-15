@@ -2,8 +2,6 @@
 //! also when there is one (the viewer sees what plays); and, where there are Chromecasts, a part
 //! of its own to cast with (Remux's `CastSheet`).
 
-use std::sync::atomic::{AtomicU64, Ordering};
-
 use nsh_base::{button, theme};
 use nsh_core::prelude::*;
 use nsh_icon::labeled_icon;
@@ -12,10 +10,6 @@ use nsh_icon_phosphor::Phosphor;
 use crate::media::{Media, MediaSource, MediaType};
 use crate::player::badges::{available_filters, matches_filters, source_badges, Badge, BadgeTone, SourceFilter};
 use crate::ui::{self, tokens::{glass, is_tv, motion, positive, rating_star}};
-
-/// Monotonic token to cancel stale in-flight `auto_play_best` lookups when another title is played
-/// or the user opens the version sheet manually.
-static AUTO_PLAY_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// The title whose versions are asked about, and its versions once they are in.
 #[derive(Clone, Default, PartialEq)]
@@ -36,7 +30,7 @@ struct CastOpen(bool);
 
 /// Always opens the version picker sheet for `media`, even when `auto_play_best` is enabled.
 pub fn choose_version(media: Media) {
-    AUTO_PLAY_SEQ.fetch_add(1, Ordering::SeqCst);
+    let _ = crate::pages::player::begin_playback_intent();
     global::<ForDownload>().set(ForDownload::default());
     let choosing = global::<Choosing>();
     choosing.set(Choosing(Some((media.clone(), None))));
@@ -67,14 +61,17 @@ pub fn play_with_choice(media: Media) {
         return;
     }
     if untracked(crate::settings::settings).auto_play_best {
-        let ticket = AUTO_PLAY_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+        let ticket = crate::pages::player::begin_playback_intent();
         crate::account::spawn_for_app(async move {
             let server = untracked(crate::cast::playback_server).unwrap_or_else(crate::hooks::server);
             let versions = server.media_sources(media.id).await.unwrap_or_default();
-            if AUTO_PLAY_SEQ.load(Ordering::SeqCst) != ticket {
+            if !crate::pages::player::is_playback_intent_current(ticket) {
                 return;
             }
-            if let Some(first) = versions.first().cloned() {
+            if let Some(first) = crate::player::failover::pick_binge_source(media.series_id, &versions) {
+                if let Some(series_id) = media.series_id {
+                    crate::player::failover::remember_binge_signature(series_id, &first);
+                }
                 crate::pages::player::play_source_with_queue(media, first, versions);
             } else {
                 crate::pages::player::play(media);
@@ -87,7 +84,7 @@ pub fn play_with_choice(media: Media) {
 
 /// Downloads `media` after its version is chosen, as Play asks it (`downloads`).
 pub fn download_with_choice(media: Media) {
-    AUTO_PLAY_SEQ.fetch_add(1, Ordering::SeqCst);
+    let _ = crate::pages::player::begin_playback_intent();
     global::<ForDownload>().set(ForDownload { on: true, ..Default::default() });
     let choosing = global::<Choosing>();
     choosing.set(Choosing(Some((media.clone(), None))));
@@ -298,6 +295,9 @@ pub fn play_choice_host() -> impl IntoElement {
                                             start_download(media.clone(), picked.clone());
                                         } else {
                                             choosing.set(Choosing(None));
+                                            if let Some(series_id) = media.series_id {
+                                                crate::player::failover::remember_binge_signature(series_id, &picked);
+                                            }
                                             crate::pages::player::play_source_with_queue(media.clone(), picked.clone(), queue.clone());
                                         }
                                     })

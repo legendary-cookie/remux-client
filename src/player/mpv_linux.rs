@@ -433,10 +433,12 @@ impl Player {
             return json!({ "error": error });
         }
         let (position, duration) = (self.double("time-pos") * 1000.0, self.double("duration") * 1000.0);
+        let buffered = (self.double("demuxer-cache-time") * 1000.0).max(position);
         let ended = self.flag("eof-reached");
         let ready = error.is_empty() && (duration > 0.0 || position > 0.0);
         json!({
             "position": position,
+            "buffered": buffered,
             "duration": duration,
             "ready": ready,
             "buffering": error.is_empty() && !ended && (!ready || self.flag("paused-for-cache")),

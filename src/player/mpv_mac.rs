@@ -184,11 +184,12 @@ fn state(text: &str) -> JsonValue {
     let parts: Vec<&str> = text.splitn(9, ',').collect();
     let number = |i: usize| parts.get(i).and_then(|p| p.parse::<f64>().ok()).unwrap_or(0.0);
     let error = parts.get(8).map(|e| e.trim()).unwrap_or_default();
-    let (position, duration, ended) = (number(0), number(1), number(3) > 0.5);
+    let (position, duration, ended, buffered) = (number(0), number(1), number(3) > 0.5, number(7));
     // Ready once the file is open (it has a length, or plays on: a live stream).
     let ready = error.is_empty() && (duration > 0.0 || position > 0.0);
     json!({
         "position": position,
+        "buffered": buffered,
         "duration": duration,
         "ready": ready,
         "buffering": error.is_empty() && !ended && !ready,

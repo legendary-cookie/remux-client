@@ -269,7 +269,7 @@ fn channel_label(stream: &MediaStream) -> Option<String> {
     }
 }
 
-fn audio_summary_label(source: &MediaSource) -> Option<String> {
+pub(crate) fn audio_summary_label(source: &MediaSource) -> Option<String> {
     let audio = primary_audio(source)?;
     let codec = audio_codec_label(audio);
     let channels = channel_label(audio);

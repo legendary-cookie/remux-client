@@ -88,6 +88,79 @@ impl std::fmt::Display for ApiError {
 
 impl std::error::Error for ApiError {}
 
+/// Normalizes an HTTP(S) URL to `"scheme://host:port"` (lowercased scheme & host, explicit
+/// effective port) so custom headers can be bound strictly to one server origin.
+pub fn normalize_origin(raw: &str) -> Option<String> {
+    let parsed = url::Url::parse(raw.trim()).ok()?;
+    let scheme = parsed.scheme();
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    let host = parsed.host_str()?;
+    let port = parsed.port_or_known_default()?;
+    Some(format!("{scheme}://{host}:{port}"))
+}
+
+fn is_reserved_header(lower_name: &str) -> bool {
+    matches!(
+        lower_name,
+        "authorization"
+            | "x-emby-authorization"
+            | "x-emby-token"
+            | "x-mediabrowser-token"
+            | "host"
+            | "content-length"
+            | "transfer-encoding"
+            | "connection"
+            | "accept"
+            | "content-type"
+            | "upgrade"
+            | "te"
+            | "trailer"
+    )
+}
+
+/// Sanitizes user-configured HTTP headers using strict RFC 9110 `http::header` parsing and
+/// rejecting reserved transport/auth headers.
+pub fn sanitize_custom_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
+    headers
+        .iter()
+        .filter_map(|(name, value)| {
+            let name = name.trim();
+            let value = value.trim();
+            if name.is_empty() || value.is_empty() {
+                return None;
+            }
+            let parsed_name = http::header::HeaderName::from_bytes(name.as_bytes()).ok()?;
+            if is_reserved_header(parsed_name.as_str()) {
+                return None;
+            }
+            let _parsed_value = http::header::HeaderValue::from_str(value).ok()?;
+            Some((name.to_owned(), value.to_owned()))
+        })
+        .collect()
+}
+
+/// Returns sanitized custom headers ONLY when `configured_origin` is explicitly set and matches
+/// `url`'s normalized `"scheme://host:port"` origin (blocking cross-host leaks and HTTPS→HTTP
+/// downgrades).
+pub fn headers_for_origin(
+    url: &url::Url,
+    configured_origin: Option<&str>,
+    headers: &[(String, String)],
+) -> Vec<(String, String)> {
+    let Some(bound) = configured_origin.and_then(normalize_origin) else {
+        return Vec::new();
+    };
+    let Some(target) = normalize_origin(url.as_str()) else {
+        return Vec::new();
+    };
+    if target != bound {
+        return Vec::new();
+    }
+    sanitize_custom_headers(headers)
+}
+
 /// The client of the server: the endpoints of the SDK, sent with NSH's `fetch` (the platform's
 /// network stack, the browser's on the web), without the `null`s in what it sends.
 #[derive(Clone)]
@@ -132,6 +205,10 @@ impl Api {
         let mut request = nsh_core::platform::HttpRequest::new(endpoint.method().as_str(), url.as_str())
             .header("Authorization", self.authorization())
             .header("Accept", "application/json");
+        let settings = nsh_core::prelude::untracked(crate::settings::settings);
+        for (name, value) in headers_for_origin(&url, settings.custom_headers_origin.as_deref(), &settings.custom_headers) {
+            request = request.header(name, value);
+        }
         for (name, value) in endpoint.headers().iter() {
             if let Ok(value) = value.to_str() {
                 request = request.header(name.as_str(), value);
@@ -164,7 +241,14 @@ impl Api {
 /// a Remux one. `None` when it does not answer.
 pub async fn public_info(host: &str) -> Option<serde_json::Value> {
     let url = format!("{}/System/Info/Public", host.trim_end_matches('/'));
-    let response = nsh_core::prelude::fetch(url.as_str()).await.ok()?;
+    let mut request = nsh_core::platform::HttpRequest::new("GET", url.as_str());
+    if let Ok(parsed) = url::Url::parse(&url) {
+        let settings = nsh_core::prelude::untracked(crate::settings::settings);
+        for (name, value) in headers_for_origin(&parsed, settings.custom_headers_origin.as_deref(), &settings.custom_headers) {
+            request = request.header(name, value);
+        }
+    }
+    let response = nsh_core::prelude::fetch(request).await.ok()?;
     if !response.ok() {
         return None;
     }
@@ -465,5 +549,72 @@ impl Endpoint for RemoveFromPlaylist {
             entry_ids: &'a str,
         }
         Query { entry_ids: &self.entry_id }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_custom_headers_enforces_rfc_and_reserved_denylist() {
+        let raw = vec![
+            (" CF-Access-Client-Id ".to_owned(), " abc.access ".to_owned()),
+            ("CF-Access-Client-Secret".to_owned(), "secret123".to_owned()),
+            ("Authorization".to_owned(), "Bearer evil".to_owned()),
+            ("X-Emby-Authorization".to_owned(), "MediaBrowser".to_owned()),
+            ("X-Emby-Token".to_owned(), "tok".to_owned()),
+            ("X-MediaBrowser-Token".to_owned(), "tok".to_owned()),
+            ("Host".to_owned(), "evil.example".to_owned()),
+            ("Content-Length".to_owned(), "99".to_owned()),
+            ("Transfer-Encoding".to_owned(), "chunked".to_owned()),
+            ("Connection".to_owned(), "close".to_owned()),
+            ("Accept".to_owned(), "*/*".to_owned()),
+            ("Content-Type".to_owned(), "text/plain".to_owned()),
+            ("Upgrade".to_owned(), "websocket".to_owned()),
+            ("TE".to_owned(), "trailers".to_owned()),
+            ("Trailer".to_owned(), "Expires".to_owned()),
+            ("Foo(Bar)".to_owned(), "1".to_owned()),
+            ("A,B".to_owned(), "1".to_owned()),
+            ("".to_owned(), "value".to_owned()),
+            ("X-Empty".to_owned(), "   ".to_owned()),
+            ("X-Injected\r\nEvil".to_owned(), "1".to_owned()),
+            ("X-Bad-Value".to_owned(), "ok\r\nX-Other: 2".to_owned()),
+            ("Bad Name".to_owned(), "1".to_owned()),
+            ("X-Api-Key".to_owned(), "key-42".to_owned()),
+        ];
+        assert_eq!(
+            sanitize_custom_headers(&raw),
+            vec![
+                ("CF-Access-Client-Id".to_owned(), "abc.access".to_owned()),
+                ("CF-Access-Client-Secret".to_owned(), "secret123".to_owned()),
+                ("X-Api-Key".to_owned(), "key-42".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn headers_for_origin_requires_exact_origin_and_blocks_downgrade() {
+        let headers = vec![("CF-Access-Client-Id".to_owned(), "id-1".to_owned())];
+        let target_https = url::Url::parse("https://MEDIA.Example/System/Info/Public").unwrap();
+        let target_http = url::Url::parse("http://media.example/System/Info/Public").unwrap();
+        let target_other_host = url::Url::parse("https://other.example/System/Info/Public").unwrap();
+        let target_other_port = url::Url::parse("https://media.example:8443/System/Info/Public").unwrap();
+
+        assert_eq!(normalize_origin("https://MEDIA.Example/subpath"), Some("https://media.example:443".to_owned()));
+        assert_eq!(normalize_origin("http://media.example"), Some("http://media.example:80".to_owned()));
+
+        // Exact origin match succeeds.
+        assert_eq!(
+            headers_for_origin(&target_https, Some("https://media.example"), &headers),
+            headers
+        );
+        // Unbound origin sends nothing.
+        assert!(headers_for_origin(&target_https, None, &headers).is_empty());
+        // HTTPS -> HTTP downgrade sends nothing.
+        assert!(headers_for_origin(&target_http, Some("https://media.example:443"), &headers).is_empty());
+        // Different host or port sends nothing.
+        assert!(headers_for_origin(&target_other_host, Some("https://media.example:443"), &headers).is_empty());
+        assert!(headers_for_origin(&target_other_port, Some("https://media.example:443"), &headers).is_empty());
     }
 }

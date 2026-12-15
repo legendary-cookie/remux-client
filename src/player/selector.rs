@@ -1,8 +1,9 @@
 //! Pure playback-engine selection model across platforms, codecs, HDR/DV profiles, and
-//! subtitle formats. Wired into platform players in Wave 1B.
+//! subtitle formats.
 
 #![allow(dead_code)]
 
+use crate::capabilities::{self, Capabilities};
 use crate::media::{MediaSource, MediaStream, MediaStreamType};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -11,6 +12,17 @@ pub enum EngineKind {
     Mpv,
     WebShaka,
     AvPlayer,
+}
+
+impl EngineKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ExoPlayer => "ExoPlayer",
+            Self::Mpv => "mpv",
+            Self::WebShaka => "Shaka",
+            Self::AvPlayer => "AVPlayer",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,6 +44,44 @@ pub struct DeviceCapabilityProfile {
     pub supports_hdr10: bool,
     pub supports_passthrough: bool,
     pub prefer_mpv: bool,
+}
+
+impl DeviceCapabilityProfile {
+    /// Builds a capability profile for the current compilation target from `capabilities` and
+    /// probed display HDR information.
+    pub fn for_current_platform(capabilities: &Capabilities) -> Self {
+        let platform = if cfg!(target_arch = "wasm32") {
+            PlatformTarget::Web
+        } else if cfg!(target_os = "android") {
+            if crate::ui::tokens::is_tv() {
+                PlatformTarget::AndroidTv
+            } else {
+                PlatformTarget::AndroidPhone
+            }
+        } else if cfg!(target_os = "ios") {
+            PlatformTarget::Ios
+        } else if cfg!(target_os = "macos") {
+            PlatformTarget::Macos
+        } else if cfg!(target_os = "linux") {
+            PlatformTarget::Linux
+        } else {
+            PlatformTarget::Windows
+        };
+        let hdr = capabilities::display_hdr();
+        #[cfg(target_os = "android")]
+        let supports_passthrough = !nsh_core::prelude::untracked(crate::settings::settings).passthrough_off;
+        #[cfg(not(target_os = "android"))]
+        let supports_passthrough = capabilities.native && (capabilities.supports_ac3 || capabilities.supports_eac3);
+
+        Self {
+            platform,
+            supports_dv: hdr.dolby_vision && hdr.dolby_vision_decoder,
+            supports_dv_p7_fel_drop: cfg!(target_os = "android") && hdr.dolby_vision,
+            supports_hdr10: capabilities.supports_hdr || hdr.hdr10,
+            supports_passthrough,
+            prefer_mpv: false,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -434,5 +484,39 @@ mod tests {
         let d_dv5 = select_engine(&profile, &dv5);
         assert_eq!(d_dv5.engine, EngineKind::WebShaka);
         assert!(!d_dv5.prefer_direct_play);
+    }
+
+    #[test]
+    fn for_current_platform_maps_capabilities_cleanly() {
+        let caps = Capabilities {
+            supports_h264: true,
+            supports_vp9: true,
+            supports_av1: true,
+            supports_hevc: true,
+            supports_ac3: true,
+            supports_eac3: true,
+            supports_flac: true,
+            supports_aac: true,
+            supports_opus: true,
+            supports_vorbis: true,
+            supports_mp3: true,
+            supports_mkv: true,
+            supports_hdr: true,
+            native: true,
+            h264_max: None,
+            hevc_max: None,
+            user_agent: "Test".to_owned(),
+        };
+        let profile = DeviceCapabilityProfile::for_current_platform(&caps);
+        assert!(profile.supports_hdr10);
+        assert!(!profile.prefer_mpv);
+        let src = source_with(vec![stream(0, MediaStreamType::Video, "hevc")], true);
+        let decision = select_engine(&profile, &src);
+        assert!(!decision.engine.label().is_empty());
+        assert!(!decision.reason.is_empty());
+        if cfg!(any(target_os = "windows", target_os = "macos", target_os = "linux")) {
+            assert_eq!(decision.engine, EngineKind::Mpv);
+            assert_eq!(decision.engine.label(), "mpv");
+        }
     }
 }

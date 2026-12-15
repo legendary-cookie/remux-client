@@ -23,6 +23,7 @@ pub const HOST: &str = "remux-video-host";
 /// How it plays, as the player reads it.
 pub struct Snapshot {
     pub position_ms: f64,
+    pub buffered_ms: f64,
     /// The subtitle's text now, its lines on lines of their own (empty: none).
     pub cues: String,
     pub duration_ms: f64,
@@ -183,19 +184,23 @@ impl WebVideo {
         start(&self.video, &self.blocked);
     }
 
-    /// Plays `url` from `start_ms`.
-    pub fn load(&self, url: String, hls: bool, start_ms: f64, subtitles: &[SubtitleTrack], shown: Option<i64>) {
+    /// Plays `url` from `start_ms` (staying paused when `start_paused` is true).
+    pub fn load(&self, url: String, hls: bool, start_ms: f64, subtitles: &[SubtitleTrack], shown: Option<i64>, start_paused: bool) {
         *self.error.borrow_mut() = None;
         self.add_subtitles(subtitles, shown);
         if !hls {
             // The start as a media fragment: the browser goes there itself.
             self.video.set_src(&format!("{url}#t={:.3}", start_ms / 1000.0));
-            self.play();
+            if !start_paused {
+                self.play();
+            }
             return;
         }
         if native_hls(&self.video) {
             self.video.set_src(&format!("{url}#t={:.3}", start_ms / 1000.0));
-            self.play();
+            if !start_paused {
+                self.play();
+            }
             return;
         }
         let native = !self.video.can_play_type("application/vnd.apple.mpegurl").is_empty();
@@ -228,7 +233,11 @@ impl WebVideo {
                     return;
                 }
                 match result {
-                    Ok(_) => start(&video, &blocked),
+                    Ok(_) => {
+                        if !start_paused {
+                            start(&video, &blocked);
+                        }
+                    }
                     Err(reason) => {
                         log::error!("shaka could not load the stream: {reason:?}");
                         *error.borrow_mut() = Some("The stream could not be loaded".to_owned());
@@ -236,7 +245,9 @@ impl WebVideo {
                 }
             } else if native {
                 video.set_src(&format!("{url}#t={:.3}", start_ms / 1000.0));
-                start(&video, &blocked);
+                if !start_paused {
+                    start(&video, &blocked);
+                }
             } else {
                 *error.borrow_mut() = Some("This browser cannot play HLS".to_owned());
             }
@@ -312,8 +323,32 @@ impl WebVideo {
             };
             format!("{reason} ({})", error.message())
         });
+        let current_s = finite(self.video.current_time());
+        let position_ms = current_s * 1000.0;
+        let ranges = self.video.buffered();
+        let mut containing_end: Option<f64> = None;
+        let mut nearest_end: Option<f64> = None;
+        for i in 0..ranges.length() {
+            let (Ok(start), Ok(end)) = (ranges.start(i), ranges.end(i)) else { continue };
+            if !start.is_finite() || !end.is_finite() {
+                continue;
+            }
+            if current_s >= start - 0.5 && current_s <= end + 0.5 {
+                containing_end = Some(end);
+                break;
+            }
+            if end >= current_s {
+                nearest_end = Some(nearest_end.map_or(end, |prev| prev.min(end)));
+            }
+        }
+        let buffered_ms = containing_end
+            .or(nearest_end)
+            .map(|end| end * 1000.0)
+            .unwrap_or(position_ms)
+            .max(position_ms);
         Snapshot {
-            position_ms: finite(self.video.current_time()) * 1000.0,
+            position_ms,
+            buffered_ms,
             cues: self.cues(),
             duration_ms: finite(self.video.duration()) * 1000.0,
             paused: self.video.paused(),
