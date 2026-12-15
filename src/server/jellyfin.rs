@@ -535,6 +535,9 @@ impl JellyfinServer {
             })
             .await?;
         crate::user_data::changed([Some(media.id), media.series_id, media.season_id]);
+        if watched {
+            crate::downloads::cleanup_watched_download(media.id, self.user_id);
+        }
         Ok(())
     }
 
@@ -1566,6 +1569,130 @@ impl JellyfinServer {
         crate::user_data::changed([Some(item_id), None, None]);
         Ok(())
     }
+
+    /// Lists active Watch Together / SyncPlay groups (`GET /SyncPlay/List`).
+    pub async fn sync_play_list(&self) -> Result<Vec<crate::player::sync_room::SyncGroup>> {
+        match self.client.execute(SyncPlayList).await {
+            Ok(value) => Ok(crate::player::sync_room::parse_sync_groups_json(&value)),
+            Err(sdks::ApiError::Http { status: 404 | 405 | 501, .. }) => {
+                Err(anyhow!(crate::player::sync_room::SYNC_PLAY_UNAVAILABLE_MSG))
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Creates a new Watch Together / SyncPlay group (`POST /SyncPlay/New`), returning the
+    /// server-assigned [`SyncGroup`] when present in the response body.
+    pub async fn sync_play_new(&self, group_name: &str) -> Result<Option<crate::player::sync_room::SyncGroup>> {
+        let name = crate::player::sync_room::sanitize_room_name(group_name)
+            .ok_or_else(|| anyhow!("Enter a room name (1–48 characters)."))?;
+        match self.client.execute(SyncPlayNew { group_name: name }).await {
+            Ok(value) => Ok(crate::player::sync_room::parse_sync_group_json(&value, None)),
+            Err(sdks::ApiError::Http { status: 404 | 405 | 501, .. }) => {
+                Err(anyhow!(crate::player::sync_room::SYNC_PLAY_UNAVAILABLE_MSG))
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Joins an existing SyncPlay group (`POST /SyncPlay/Join`).
+    pub async fn sync_play_join(&self, group_id: &str) -> Result<()> {
+        let group_id = group_id.trim();
+        if group_id.is_empty() {
+            return Err(anyhow!("Missing room id."));
+        }
+        match self
+            .client
+            .execute(SyncPlayJoin {
+                group_id: group_id.to_owned(),
+            })
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(sdks::ApiError::Http { status: 404 | 405 | 501, .. }) => {
+                Err(anyhow!(crate::player::sync_room::SYNC_PLAY_UNAVAILABLE_MSG))
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Leaves the active SyncPlay group (`POST /SyncPlay/Leave`).
+    pub async fn sync_play_leave(&self) -> Result<()> {
+        match self.client.execute(SyncPlayAction::Leave).await {
+            Ok(_) => Ok(()),
+            Err(sdks::ApiError::Http { status: 404 | 405 | 501, .. }) => {
+                Err(anyhow!(crate::player::sync_room::SYNC_PLAY_UNAVAILABLE_MSG))
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Broadcasts a SyncPlay pause command (`POST /SyncPlay/Pause`).
+    pub async fn sync_play_pause(&self) -> Result<()> {
+        match self.client.execute(SyncPlayAction::Pause).await {
+            Ok(_) => Ok(()),
+            Err(sdks::ApiError::Http { status: 404 | 405 | 501, .. }) => {
+                Err(anyhow!(crate::player::sync_room::SYNC_PLAY_UNAVAILABLE_MSG))
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Broadcasts a SyncPlay unpause/play command (`POST /SyncPlay/Unpause`).
+    pub async fn sync_play_unpause(&self) -> Result<()> {
+        match self.client.execute(SyncPlayAction::Unpause).await {
+            Ok(_) => Ok(()),
+            Err(sdks::ApiError::Http { status: 404 | 405 | 501, .. }) => {
+                Err(anyhow!(crate::player::sync_room::SYNC_PLAY_UNAVAILABLE_MSG))
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Broadcasts a SyncPlay seek command (`POST /SyncPlay/Seek`).
+    pub async fn sync_play_seek(&self, position_ms: f64) -> Result<()> {
+        let ticks = (position_ms.max(0.0) * 10_000.0).round() as i64;
+        match self.client.execute(SyncPlaySeek { position_ticks: ticks }).await {
+            Ok(_) => Ok(()),
+            Err(sdks::ApiError::Http { status: 404 | 405 | 501, .. }) => {
+                Err(anyhow!(crate::player::sync_room::SYNC_PLAY_UNAVAILABLE_MSG))
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Reports client playback readiness to the SyncPlay group (`POST /SyncPlay/Ready`) so
+    /// Jellyfin transitions the room out of `Waiting` after join, queue update, or remote seek.
+    pub async fn sync_play_ready(
+        &self,
+        position_ms: f64,
+        is_playing: bool,
+        playlist_item_id: Option<&str>,
+    ) -> Result<()> {
+        let ticks = (position_ms.max(0.0) * 10_000.0).round() as i64;
+        let when = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let item_id = playlist_item_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("00000000-0000-0000-0000-000000000000")
+            .to_owned();
+        match self
+            .client
+            .execute(SyncPlayReady {
+                when,
+                position_ticks: ticks,
+                is_playing,
+                playlist_item_id: item_id,
+            })
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(sdks::ApiError::Http { status: 404 | 405 | 501, .. }) => {
+                Err(anyhow!(crate::player::sync_room::SYNC_PLAY_UNAVAILABLE_MSG))
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
 }
 
 /// A remote subtitle result returned by `GET /Items/{item_id}/RemoteSearch/Subtitles/{language}`.
@@ -1892,6 +2019,138 @@ impl Endpoint for SetUserRating {
         self.likes
             .map(|likes| vec![("Likes", if likes { "true" } else { "false" })])
             .unwrap_or_default()
+    }
+}
+
+/// `GET /SyncPlay/List`: lists active Watch Together / SyncPlay rooms.
+#[derive(Clone)]
+struct SyncPlayList;
+
+impl Endpoint for SyncPlayList {
+    type Output = serde_json::Value;
+
+    fn path(&self) -> String {
+        "/SyncPlay/List".to_owned()
+    }
+}
+
+/// `POST /SyncPlay/New`: creates a new Watch Together / SyncPlay room.
+#[derive(Clone)]
+struct SyncPlayNew {
+    group_name: String,
+}
+
+impl Endpoint for SyncPlayNew {
+    type Output = serde_json::Value;
+
+    fn path(&self) -> String {
+        "/SyncPlay/New".to_owned()
+    }
+
+    fn method(&self) -> http::Method {
+        http::Method::POST
+    }
+
+    fn body(&self) -> remux_sdks::Body {
+        remux_sdks::Body::Json(serde_json::json!({ "GroupName": self.group_name }))
+    }
+}
+
+/// `POST /SyncPlay/Join`: joins an existing SyncPlay room.
+#[derive(Clone)]
+struct SyncPlayJoin {
+    group_id: String,
+}
+
+impl Endpoint for SyncPlayJoin {
+    type Output = serde_json::Value;
+
+    fn path(&self) -> String {
+        "/SyncPlay/Join".to_owned()
+    }
+
+    fn method(&self) -> http::Method {
+        http::Method::POST
+    }
+
+    fn body(&self) -> remux_sdks::Body {
+        remux_sdks::Body::Json(serde_json::json!({ "GroupId": self.group_id }))
+    }
+}
+
+/// `POST /SyncPlay/{Leave,Pause,Unpause}`.
+#[derive(Clone, Copy)]
+enum SyncPlayAction {
+    Leave,
+    Pause,
+    Unpause,
+}
+
+impl Endpoint for SyncPlayAction {
+    type Output = serde_json::Value;
+
+    fn path(&self) -> String {
+        match self {
+            Self::Leave => "/SyncPlay/Leave".to_owned(),
+            Self::Pause => "/SyncPlay/Pause".to_owned(),
+            Self::Unpause => "/SyncPlay/Unpause".to_owned(),
+        }
+    }
+
+    fn method(&self) -> http::Method {
+        http::Method::POST
+    }
+}
+
+/// `POST /SyncPlay/Seek`: seeks the SyncPlay room to `position_ticks`.
+#[derive(Clone)]
+struct SyncPlaySeek {
+    position_ticks: i64,
+}
+
+impl Endpoint for SyncPlaySeek {
+    type Output = serde_json::Value;
+
+    fn path(&self) -> String {
+        "/SyncPlay/Seek".to_owned()
+    }
+
+    fn method(&self) -> http::Method {
+        http::Method::POST
+    }
+
+    fn body(&self) -> remux_sdks::Body {
+        remux_sdks::Body::Json(serde_json::json!({ "PositionTicks": self.position_ticks }))
+    }
+}
+
+/// `POST /SyncPlay/Ready`: reports client readiness to the active SyncPlay group.
+#[derive(Clone)]
+struct SyncPlayReady {
+    when: String,
+    position_ticks: i64,
+    is_playing: bool,
+    playlist_item_id: String,
+}
+
+impl Endpoint for SyncPlayReady {
+    type Output = serde_json::Value;
+
+    fn path(&self) -> String {
+        "/SyncPlay/Ready".to_owned()
+    }
+
+    fn method(&self) -> http::Method {
+        http::Method::POST
+    }
+
+    fn body(&self) -> remux_sdks::Body {
+        remux_sdks::Body::Json(serde_json::json!({
+            "When": self.when,
+            "PositionTicks": self.position_ticks,
+            "IsPlaying": self.is_playing,
+            "PlaylistItemId": self.playlist_item_id,
+        }))
     }
 }
 

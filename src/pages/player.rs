@@ -35,6 +35,7 @@ use crate::player::failover::{self, DEFAULT_MAX_FAILOVER_ATTEMPTS, FailoverNext,
 use crate::player::reporter::Reporter;
 use crate::player::selector::{self, DeviceCapabilityProfile, EngineDecision};
 use crate::player::stream::{self, ResolvedStream, Segment, SegmentKind};
+use crate::player::sync_room::{self, DriftAction, RemoteApplyGuard, SyncCommand};
 use crate::server::RemoteSubtitle;
 use crate::ui::{self, Apply, tokens::{glass, is_tv, motion, positive, rating_star, scrim, track}};
 
@@ -880,7 +881,11 @@ fn playback(
     let started = signal(false);
     let ended = signal(false);
     let seeking = signal(false);
-    let rate = signal(1.0f64);
+    // Keep user's explicit playback speed separate from any temporary SyncPlay ±5% rate nudge so
+    // manual speed changes / 2× boost never adopt a temporary sync nudge as the permanent rate.
+    let user_base_rate = signal(1.0f64);
+    let sync_nudge_rate = signal(None::<f64>);
+    let rate = computed(move || sync_nudge_rate.get().unwrap_or_else(|| user_base_rate.get()));
     let aspect = signal(AspectMode::Fit);
     // The web's: a phone and a TV have keys for the volume.
     let kept = global::<WebVolume>().get_untracked();
@@ -986,6 +991,15 @@ fn playback(
     let options_open = signal(false);
     let chapters_open = signal(false);
     let shortcuts_open = signal(false);
+    let sync_room_open = signal(false);
+    let sync_server = playing_server.clone();
+    let sync_server_addr = playing_server.address();
+    let sync_user_id = playing_server.user_id();
+    let sync_apply_guard = stored(RemoteApplyGuard::default());
+    let sync_nudge_target = stored(None::<(f64, f64)>);
+    let sync_nudge_seq = stored(0u32);
+    let eof_smart_server = playing_server.clone();
+    let eof_smart_item = item.clone();
     // Non-blocking chapter markers & Jellyfin 10.9+ Trickplay sprite metadata for VOD playback.
     let chapters_item_id = resolved.item_id;
     let chapters_source_id = resolved.source_id;
@@ -1205,6 +1219,7 @@ fn playback(
                 && !options_open.get_untracked()
                 && !chapters_open.get_untracked()
                 && !subtitles_open.get_untracked()
+                && !sync_room_open.get_untracked()
             {
                 controls.set(false);
                 // The remote's (or the keyboard's) focus was in the controls, which are gone: back
@@ -1234,12 +1249,235 @@ fn playback(
         #[cfg(not(target_arch = "wasm32"))]
         None => video_ref.command("seek", json!({ "ms": ms })),
     };
-    let seek_to = move |ms: f64| {
-        segments_stored.with(|segs| {
-            auto_skipped.with(|skipped| mark_segments_containing(segs, ms, skipped));
-        });
-        raw_seek_to(ms);
+    let report_sync_ready = {
+        let srv = sync_server.clone();
+        let addr = sync_server_addr.clone();
+        move |position_ms_override: Option<f64>, playlist_override: Option<String>| {
+            let Some(room) = sync_room::active_room_untracked(&addr, sync_user_id) else {
+                return;
+            };
+            let pos_ms = position_ms_override.unwrap_or_else(|| position.get_untracked() * 1000.0);
+            let is_playing = !paused.get_untracked();
+            let playlist_id = playlist_override.or(room.playlist_item_id);
+            let srv = srv.clone();
+            spawn(async move {
+                if let Err(err) = srv.sync_play_ready(pos_ms, is_playing, playlist_id.as_deref()).await {
+                    log::debug!("sync_room ready report failed: {err}");
+                }
+            });
+        }
     };
+    let broadcast_sync_pause = {
+        let srv = sync_server.clone();
+        let addr = sync_server_addr.clone();
+        move |is_paused: bool| {
+            if sync_apply_guard.with(|g| g.is_applying_remote()) {
+                return;
+            }
+            if sync_room::active_room_untracked(&addr, sync_user_id).is_none() {
+                return;
+            }
+            let srv = srv.clone();
+            spawn(async move {
+                let res = if is_paused {
+                    srv.sync_play_pause().await
+                } else {
+                    srv.sync_play_unpause().await
+                };
+                if let Err(err) = res {
+                    log::debug!("sync_room pause/unpause broadcast failed: {err}");
+                }
+            });
+        }
+    };
+    let broadcast_sync_seek = {
+        let srv = sync_server.clone();
+        let addr = sync_server_addr.clone();
+        move |ms: f64| {
+            if sync_apply_guard.with(|g| g.is_applying_remote()) {
+                return;
+            }
+            if sync_room::active_room_untracked(&addr, sync_user_id).is_none() {
+                return;
+            }
+            let srv = srv.clone();
+            spawn(async move {
+                if let Err(err) = srv.sync_play_seek(ms).await {
+                    log::debug!("sync_room seek broadcast failed: {err}");
+                }
+            });
+        }
+    };
+    let seek_to = {
+        let broadcast_sync_seek = broadcast_sync_seek.clone();
+        move |ms: f64| {
+            segments_stored.with(|segs| {
+                auto_skipped.with(|skipped| mark_segments_containing(segs, ms, skipped));
+            });
+            raw_seek_to(ms);
+            broadcast_sync_seek(ms);
+        }
+    };
+    // Apply incoming WebSocket SyncPlay commands via `projected_target_ms` + `compute_drift_action`.
+    {
+        let last_sync_seq = stored(sync_room::latest_command_seq_untracked());
+        let addr = sync_server_addr.clone();
+        let report_sync_ready = report_sync_ready.clone();
+        effect(move || {
+            let (seq, maybe_cmd) = sync_room::latest_command();
+            let already_seen = last_sync_seq.with(|prev| {
+                if *prev == seq {
+                    true
+                } else {
+                    *prev = seq;
+                    false
+                }
+            });
+            if already_seen {
+                return;
+            }
+            let Some(cmd) = maybe_cmd else { return };
+            let addr = addr.clone();
+            let report_sync_ready = report_sync_ready.clone();
+            untracked(move || {
+                let Some(room) = sync_room::active_room_untracked(&addr, sync_user_id) else {
+                    return;
+                };
+                if cmd.group_id() != Some(room.id.as_str()) {
+                    return;
+                }
+                let now = nsh_core::time::unix_ms();
+                let base_rate = user_base_rate.get_untracked();
+                sync_apply_guard.with(RemoteApplyGuard::enter);
+                let clear_nudge = || {
+                    if sync_nudge_rate.get_untracked().is_some() {
+                        sync_nudge_rate.set(None);
+                    }
+                    sync_nudge_target.with(|t| *t = None);
+                };
+                let apply_drift = |raw_target_ms: f64, when_ms: Option<f64>, is_playing: bool| -> Option<f64> {
+                    let target_ms = sync_room::projected_target_ms(raw_target_ms, when_ms, now, base_rate, is_playing);
+                    let local_ms = position.get_untracked() * 1000.0;
+                    match sync_room::compute_drift_action(local_ms, target_ms, base_rate) {
+                        DriftAction::InSync => {
+                            clear_nudge();
+                            None
+                        }
+                        DriftAction::NudgeRate(nudged) => {
+                            sync_nudge_rate.set(Some(nudged));
+                            sync_nudge_target.with(|t| *t = Some((target_ms, now)));
+                            let token = sync_nudge_seq.with(|s| {
+                                *s = s.wrapping_add(1);
+                                *s
+                            });
+                            set_timeout(Duration::from_secs(4), move || {
+                                if sync_nudge_seq.with(|s| *s) == token {
+                                    sync_nudge_rate.set(None);
+                                    sync_nudge_target.with(|t| *t = None);
+                                }
+                            });
+                            None
+                        }
+                        DriftAction::HardSeek(target) => {
+                            clear_nudge();
+                            raw_seek_to(target);
+                            position.set(target / 1000.0);
+                            Some(target)
+                        }
+                    }
+                };
+                match cmd {
+                    SyncCommand::Play {
+                        position_ms,
+                        when_ms,
+                        ..
+                    } => {
+                        let sought = position_ms.and_then(|target_ms| apply_drift(target_ms, when_ms, true));
+                        if paused.get_untracked() {
+                            paused.set(false);
+                        }
+                        if let Some(pos) = sought {
+                            report_sync_ready(Some(pos), None);
+                        }
+                    }
+                    SyncCommand::Pause {
+                        position_ms,
+                        when_ms,
+                        ..
+                    } => {
+                        clear_nudge();
+                        let mut sought = None;
+                        if let Some(target_ms) = position_ms {
+                            let projected = sync_room::projected_target_ms(target_ms, when_ms, now, base_rate, false);
+                            if (projected - position.get_untracked() * 1000.0).abs() > sync_room::DEADBAND_MS {
+                                raw_seek_to(projected);
+                                position.set(projected / 1000.0);
+                                sought = Some(projected);
+                            }
+                        }
+                        if !paused.get_untracked() {
+                            paused.set(true);
+                        }
+                        if let Some(pos) = sought {
+                            report_sync_ready(Some(pos), None);
+                        }
+                    }
+                    SyncCommand::Seek {
+                        position_ms,
+                        when_ms,
+                        ..
+                    } => {
+                        let is_playing = !paused.get_untracked();
+                        if let Some(pos) = apply_drift(position_ms, when_ms, is_playing) {
+                            report_sync_ready(Some(pos), None);
+                        }
+                    }
+                    SyncCommand::Stop { .. } => {
+                        clear_nudge();
+                        if !paused.get_untracked() {
+                            paused.set(true);
+                        }
+                    }
+                }
+                sync_apply_guard.with(RemoteApplyGuard::leave);
+            });
+        });
+    }
+    // Respond to SyncPlay `PlayQueue` updates by aligning position if needed and reporting Ready.
+    {
+        let last_queue_seq = stored(sync_room::latest_queue_seq_untracked());
+        let report_sync_ready = report_sync_ready.clone();
+        effect(move || {
+            let (seq, playlist_item_id, position_ms) = sync_room::latest_queue_event();
+            let already_seen = last_queue_seq.with(|prev| {
+                if *prev == seq {
+                    true
+                } else {
+                    *prev = seq;
+                    false
+                }
+            });
+            if already_seen {
+                return;
+            }
+            let report_sync_ready = report_sync_ready.clone();
+            untracked(move || {
+                if !started.get_untracked() {
+                    return;
+                }
+                let mut target_override = None;
+                if let Some(target_ms) = position_ms
+                    && (target_ms - position.get_untracked() * 1000.0).abs() > sync_room::DEADBAND_MS
+                {
+                    let clamped = target_ms.max(0.0);
+                    raw_seek_to(clamped);
+                    position.set(clamped / 1000.0);
+                    target_override = Some(clamped);
+                }
+                report_sync_ready(target_override, playlist_item_id);
+            });
+        });
+    }
     // Where it is, for when it goes on elsewhere, and for the report as it stops.
     {
         let last_at = last_at.clone();
@@ -1251,19 +1489,28 @@ fn playback(
             }
         });
     }
-    let seek_by = move |seconds: f64| {
-        if live {
-            return;
+    let seek_by = {
+        let seek_to = seek_to.clone();
+        move |seconds: f64| {
+            if live {
+                return;
+            }
+            let to = (position.get_untracked() + seconds).clamp(0.0, duration.get_untracked());
+            position.set(to);
+            seek_to(to * 1000.0);
+            show_controls();
         }
-        let to = (position.get_untracked() + seconds).clamp(0.0, duration.get_untracked());
-        position.set(to);
-        seek_to(to * 1000.0);
-        show_controls();
     };
     let toggle = {
         let report = report.clone();
+        let broadcast_sync_pause = broadcast_sync_pause.clone();
         move || {
-            paused.update(|paused| *paused = !*paused);
+            let mut next_paused = false;
+            paused.update(|paused| {
+                *paused = !*paused;
+                next_paused = *paused;
+            });
+            broadcast_sync_pause(next_paused);
             report(Stage::Progress);
             show_controls();
         }
@@ -1351,6 +1598,7 @@ fn playback(
         let resume = resume.clone();
         let request = request.clone();
         let report = report.clone();
+        let report_sync_ready = report_sync_ready.clone();
         Rc::new(move |state: &serde_json::Value| {
             let number = |key: &str| state.get(key).and_then(serde_json::Value::as_f64).unwrap_or(0.0);
             let flag = |key: &str| state.get(key).and_then(serde_json::Value::as_bool).unwrap_or(false);
@@ -1440,7 +1688,26 @@ fn playback(
                 started.set(true);
                 live_retries.with(|retries| *retries = 0);
                 report(Stage::Start);
+                report_sync_ready(None, None);
                 show_controls();
+            }
+            // Restore `user_base_rate` as soon as a temporary SyncPlay rate nudge converges back
+            // inside the ±DEADBAND_MS deadband.
+            if sync_nudge_rate.get_untracked().is_some()
+                && let Some((ref_target_ms, ref_now_ms)) = sync_nudge_target.with(|t| *t)
+            {
+                let base_rate = user_base_rate.get_untracked();
+                let projected = sync_room::projected_target_ms(
+                    ref_target_ms,
+                    Some(ref_now_ms),
+                    nsh_core::time::unix_ms(),
+                    base_rate,
+                    !paused.get_untracked(),
+                );
+                if (projected - position.get_untracked() * 1000.0).abs() <= sync_room::DEADBAND_MS {
+                    sync_nudge_rate.set(None);
+                    sync_nudge_target.with(|t| *t = None);
+                }
             }
             // Auto-skip configured segments once per playback, never racing Up Next on episode outros.
             if !live && started.get_untracked() && !seeking.get_untracked() && !ended.get_untracked() {
@@ -1470,6 +1737,14 @@ fn playback(
                 }
                 if let (Some(series_id), Some(source)) = (series_id, active_source_for_eof.as_ref()) {
                     failover::remember_binge_signature(series_id, source);
+                }
+                crate::downloads::cleanup_watched_download(item_id_for_state, sync_user_id);
+                if is_episode {
+                    let srv = eof_smart_server.clone();
+                    let finished = eof_smart_item.clone();
+                    crate::account::spawn_for_app(async move {
+                        crate::downloads::trigger_smart_downloads(srv, finished).await;
+                    });
                 }
                 // The next episode of a show, else the player closes. Never fail over on EOF.
                 match untracked(|| next.get()).flatten() {
@@ -1618,14 +1893,18 @@ fn playback(
     let quick_boost_prev = stored(None::<f64>);
     let set_manual_rate = move |new_rate: f64| {
         quick_boost_prev.with(|prev| *prev = None);
-        rate.set(new_rate);
+        sync_nudge_rate.set(None);
+        sync_nudge_target.with(|t| *t = None);
+        user_base_rate.set(new_rate);
     };
     let toggle_boost = move || {
         if live {
             return;
         }
-        let next_rate = quick_boost_prev.with(|prev| toggle_quick_boost(rate.get_untracked(), prev));
-        rate.set(next_rate);
+        let next_rate = quick_boost_prev.with(|prev| toggle_quick_boost(user_base_rate.get_untracked(), prev));
+        sync_nudge_rate.set(None);
+        sync_nudge_target.with(|t| *t = None);
+        user_base_rate.set(next_rate);
         show_toast(format!("Speed: {}", format_speed_label(next_rate)));
         show_controls();
     };
@@ -1633,7 +1912,7 @@ fn playback(
         if live {
             return;
         }
-        let next_rate = step_speed(rate.get_untracked(), delta);
+        let next_rate = step_speed(user_base_rate.get_untracked(), delta);
         set_manual_rate(next_rate);
         show_toast(format!("Speed: {}", format_speed_label(next_rate)));
         show_controls();
@@ -1650,38 +1929,41 @@ fn playback(
             show_controls();
         }
     };
-    let on_surface_tap = move |zone: TapZone| {
-        if has_keyboard() && !is_tv() {
-            root.focus();
-        }
-        if live || zone == TapZone::Center {
-            double_tap.with(DoubleTapSeek::reset);
-            tap_seq.with(|seq| *seq = seq.wrapping_add(1));
-            toggle_controls_tap();
-            return;
-        }
-        let now = nsh_core::time::unix_ms();
-        let triggered = double_tap.with(|dt| dt.on_tap(zone, now));
-        let seq = tap_seq.with(|seq| {
-            *seq = seq.wrapping_add(1);
-            *seq
-        });
-        if let Some(steps) = triggered {
-            let step_secs = seek_step();
-            let dir = if steps < 0 { -1.0 } else { 1.0 };
-            let to = (position.get_untracked() + dir * step_secs).clamp(0.0, duration.get_untracked());
-            position.set(to);
-            seek_to(to * 1000.0);
-            let total_secs = steps * (step_secs as i32);
-            show_toast(format!("{total_secs:+}s"));
-        } else {
-            // Use the exact same deadline as `DoubleTapSeek::WINDOW_MS` so a second tap can never
-            // both toggle controls AND trigger a seek.
-            set_timeout(Duration::from_millis(DoubleTapSeek::WINDOW_MS as u64), move || {
-                if tap_seq.with(|cur| *cur) == seq {
-                    toggle_controls_tap();
-                }
+    let on_surface_tap = {
+        let seek_to = seek_to.clone();
+        move |zone: TapZone| {
+            if has_keyboard() && !is_tv() {
+                root.focus();
+            }
+            if live || zone == TapZone::Center {
+                double_tap.with(DoubleTapSeek::reset);
+                tap_seq.with(|seq| *seq = seq.wrapping_add(1));
+                toggle_controls_tap();
+                return;
+            }
+            let now = nsh_core::time::unix_ms();
+            let triggered = double_tap.with(|dt| dt.on_tap(zone, now));
+            let seq = tap_seq.with(|seq| {
+                *seq = seq.wrapping_add(1);
+                *seq
             });
+            if let Some(steps) = triggered {
+                let step_secs = seek_step();
+                let dir = if steps < 0 { -1.0 } else { 1.0 };
+                let to = (position.get_untracked() + dir * step_secs).clamp(0.0, duration.get_untracked());
+                position.set(to);
+                seek_to(to * 1000.0);
+                let total_secs = steps * (step_secs as i32);
+                show_toast(format!("{total_secs:+}s"));
+            } else {
+                // Use the exact same deadline as `DoubleTapSeek::WINDOW_MS` so a second tap can never
+                // both toggle controls AND trigger a seek.
+                set_timeout(Duration::from_millis(DoubleTapSeek::WINDOW_MS as u64), move || {
+                    if tap_seq.with(|cur| *cur) == seq {
+                        toggle_controls_tap();
+                    }
+                });
+            }
         }
     };
     let next_for_key = next;
@@ -1689,6 +1971,9 @@ fn playback(
     let handle_media_action = {
         let toggle = toggle.clone();
         let report = report.clone();
+        let broadcast_sync_pause = broadcast_sync_pause.clone();
+        let seek_to = seek_to.clone();
+        let seek_by = seek_by.clone();
         let subtitle_cycle = subtitle_cycle.clone();
         move |action: MediaKeyAction| {
             match action {
@@ -1696,6 +1981,7 @@ fn playback(
                 MediaKeyAction::Play => {
                     if paused.get_untracked() {
                         paused.set(false);
+                        broadcast_sync_pause(false);
                         report(Stage::Progress);
                     }
                     show_controls();
@@ -1703,6 +1989,7 @@ fn playback(
                 MediaKeyAction::Pause => {
                     if !paused.get_untracked() {
                         paused.set(true);
+                        broadcast_sync_pause(true);
                         report(Stage::Progress);
                     }
                     show_controls();
@@ -1778,6 +2065,8 @@ fn playback(
     };
     let web_key = {
         let toggle = toggle.clone();
+        let seek_to = seek_to.clone();
+        let seek_by = seek_by.clone();
         move |key: &str| -> bool {
             match key {
                 " " | "k" | "K" => toggle(),
@@ -1860,6 +2149,8 @@ fn playback(
         // the keys go between them (Remux's rows). Other keys are a keyboard's (`web_key`).
         .apply({
             let toggle = toggle.clone();
+            let seek_to = seek_to.clone();
+            let seek_by = seek_by.clone();
             let request = request.clone();
             let web_key = web_key.clone();
             let handle_media_action = handle_media_action.clone();
@@ -1883,17 +2174,20 @@ fn playback(
                     crate::tv_focus::pressed(options_button);
                     options_open.set(true);
                 })));
+                let seek_by_back = seek_by.clone();
+                let seek_by_fwd = seek_by.clone();
                 let middle: Vec<(ElementRef, Action)> = vec![
-                    (back_button, Rc::new(move || if live { zap(-1) } else { seek_by(-seek_step()) })),
+                    (back_button, Rc::new(move || if live { zap(-1) } else { seek_by_back(-seek_step()) })),
                     (play_button, Rc::new({
                         let toggle = toggle.clone();
                         move || toggle()
                     })),
-                    (forward_button, Rc::new(move || if live { zap(1) } else { seek_by(seek_step()) })),
+                    (forward_button, Rc::new(move || if live { zap(1) } else { seek_by_fwd(seek_step()) })),
                 ];
                 let rows = Rc::new([top, middle]);
                 let corner_press = {
                     let request = request.clone();
+                    let seek_to = seek_to.clone();
                     let _ = request;
                     move || {
                         if show_next.get_untracked() {
@@ -2050,6 +2344,9 @@ fn playback(
         // Non-TV 3-zone tap overlay (Left 35% / Center 30% / Right 35%) for single-tap controls
         // toggle and double-tap ±seek_step_secs seeking.
         .child((!is_tv()).then(move || {
+            let tap_left = on_surface_tap.clone();
+            let tap_center = on_surface_tap.clone();
+            let tap_right = on_surface_tap;
             view()
                 .absolute()
                 .inset_0()
@@ -2058,19 +2355,19 @@ fn playback(
                     view()
                         .w(Length::from(nsh_core::geometry::Percentage(0.35)))
                         .h_full()
-                        .on_press(move || on_surface_tap(TapZone::Left)),
+                        .on_press(move || tap_left(TapZone::Left)),
                 )
                 .child(
                     view()
                         .w(Length::from(nsh_core::geometry::Percentage(0.30)))
                         .h_full()
-                        .on_press(move || on_surface_tap(TapZone::Center)),
+                        .on_press(move || tap_center(TapZone::Center)),
                 )
                 .child(
                     view()
                         .w(Length::from(nsh_core::geometry::Percentage(0.35)))
                         .h_full()
-                        .on_press(move || on_surface_tap(TapZone::Right)),
+                        .on_press(move || tap_right(TapZone::Right)),
                 )
         }))
         // The subtitle the player read, over the bottom of the picture, in the settings' look.
@@ -2132,10 +2429,17 @@ fn playback(
             {
                 let controls_title = title.clone();
                 let trickplay_ctx = trickplay_ctx.clone();
+                let controls_seek_to = seek_to.clone();
+                let controls_seek_by = seek_by.clone();
+                let controls_sync_addr = sync_server_addr.clone();
                 move || {
                     let title = controls_title.clone();
                     let toggle = toggle.clone();
                     let trickplay_ctx = trickplay_ctx.clone();
+                    let seek_to = controls_seek_to.clone();
+                    let seek_by_back = controls_seek_by.clone();
+                    let seek_by_fwd = controls_seek_by.clone();
+                    let pill_sync_addr = controls_sync_addr.clone();
                 view()
                     .absolute()
                     .inset_0()
@@ -2153,6 +2457,29 @@ fn playback(
                             .gradient_to(theme().background.opacity(0.0))
                             .child(round_button(Phosphor::CaretLeft, "Close", stop).element_ref(&close_button))
                             .child(text(title).flex_1().text_lg().font_weight(FontWeight::SEMIBOLD).number_of_lines(1).text_color(theme().foreground))
+                            // Watch Together active room pill when synced with a room.
+                            .child(dynamic(move || {
+                                let Some(room) = sync_room::active_room(&pill_sync_addr, sync_user_id) else {
+                                    return view().into_element();
+                                };
+                                let label = format!("Synced · {}", room.name);
+                                button()
+                                    .h(px(36.0))
+                                    .px_3()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2()
+                                    .rounded_full()
+                                    .bg(glass())
+                                    .border_1()
+                                    .border_color(theme().border)
+                                    .text_color(theme().foreground)
+                                    .accessibility_label(label.clone())
+                                    .on_press(move || sync_room_open.set(true))
+                                    .child(labeled_icon(Phosphor::Users, "").size(px(15.0)).text_color(positive()))
+                                    .child(text(label).text_xs().font_weight(FontWeight::SEMIBOLD).number_of_lines(1))
+                                    .into_element()
+                            }))
                             // The web: the volume and full screen (a phone and a TV have keys and a
                             // screen of their own).
                             .child(has_keyboard().then(|| volume_control(volume, muted)))
@@ -2166,7 +2493,7 @@ fn playback(
                             }).element_ref(&subtitles_button)))
                             // Quick 2× speed boost pill for one-tap jump to 2× and back.
                             .child((!live).then(move || {
-                                let boosted = move || (rate.get() - 2.0).abs() < 0.01;
+                                let boosted = move || (user_base_rate.get() - 2.0).abs() < 0.01;
                                 button()
                                     .h(px(40.0))
                                     .px_3()
@@ -2212,7 +2539,7 @@ fn playback(
                                     .style_when(move || !can_zap(-1), |s| s.opacity(0.4))
                                     .into_element()
                             } else {
-                                round_button(Phosphor::ArrowCounterClockwise, "Back", move || seek_by(-seek_step())).element_ref(&back_button).into_element()
+                                round_button(Phosphor::ArrowCounterClockwise, "Back", move || seek_by_back(-seek_step())).element_ref(&back_button).into_element()
                             })
                             .child(
                                 round_button(
@@ -2229,7 +2556,7 @@ fn playback(
                                     .style_when(move || !can_zap(1), |s| s.opacity(0.4))
                                     .into_element()
                             } else {
-                                round_button(Phosphor::ArrowClockwise, "Forward", move || seek_by(seek_step())).element_ref(&forward_button).into_element()
+                                round_button(Phosphor::ArrowClockwise, "Forward", move || seek_by_fwd(seek_step())).element_ref(&forward_button).into_element()
                             }),
                     )
                     .child(
@@ -2271,21 +2598,28 @@ fn playback(
         ))
         // The corner: "Up next" near the end, else the skip of what plays now; also with the
         // controls hidden.
-        .child(when(corner, move || {
-            view()
-                .absolute()
-                .right(px(24.0))
-                .bottom(px(if is_tv() { 160.0 } else { 140.0 }))
-                .child(dynamic(move || match (show_next.get(), next.get().flatten(), skippable.get()) {
-                    (true, Some(episode), _) => untracked(|| up_next(episode, corner_button, play_button).into_element()),
-                    (_, _, Some((kind, end))) => ui::text_button(ui::Variant::Primary, ui::Size::Regular, Phosphor::SkipForward, kind.skip_label(), move || {
-                        seek_to(end);
-                        position.set(end / 1000.0);
-                    })
-                    .element_ref(&corner_button)
-                    .into_element(),
-                    _ => view().into_element(),
-                }))
+        .child(when(corner, {
+            let corner_seek_to = seek_to.clone();
+            move || {
+                let corner_seek_to = corner_seek_to.clone();
+                view()
+                    .absolute()
+                    .right(px(24.0))
+                    .bottom(px(if is_tv() { 160.0 } else { 140.0 }))
+                    .child(dynamic(move || match (show_next.get(), next.get().flatten(), skippable.get()) {
+                        (true, Some(episode), _) => untracked(|| up_next(episode, corner_button, play_button).into_element()),
+                        (_, _, Some((kind, end))) => {
+                            let seek_to = corner_seek_to.clone();
+                            ui::text_button(ui::Variant::Primary, ui::Size::Regular, Phosphor::SkipForward, kind.skip_label(), move || {
+                                seek_to(end);
+                                position.set(end / 1000.0);
+                            })
+                            .element_ref(&corner_button)
+                            .into_element()
+                        }
+                        _ => view().into_element(),
+                    }))
+            }
         }))
         .child(when(
             move || failed.get().is_some(),
@@ -2344,8 +2678,9 @@ fn playback(
             stats_open,
             shortcuts_open,
             chapters_open,
+            sync_room_open,
             chapters_list,
-            rate,
+            user_base_rate,
             set_manual_rate,
             aspect,
             item.clone(),
@@ -2353,6 +2688,14 @@ fn playback(
             resume.clone(),
         ))
         .child(chapters_sheet(chapters_open, chapters_list, position, duration, seek_to, show_controls))
+        .child(sync_room_sheet(
+            sync_room_open,
+            sync_server,
+            sync_server_addr,
+            sync_user_id,
+            started,
+            report_sync_ready,
+        ))
         .child(shortcuts_sheet(shortcuts_open))
 }
 
@@ -2768,16 +3111,18 @@ fn chapters_sheet(
     chapters_list: Memo<Vec<Chapter>>,
     position: Signal<f64>,
     duration: Signal<f64>,
-    seek_to: impl Fn(f64) + Copy + 'static,
+    seek_to: impl Fn(f64) + Clone + 'static,
     show_controls: impl Fn() + Copy + 'static,
 ) -> impl IntoElement {
     ui::sheet(open, "Chapters", move || {
+        let seek_to = seek_to.clone();
         dynamic(move || {
             let list = chapters_list.get();
             if list.is_empty() {
                 return ui::menu_note("No chapters available.").into_element();
             }
             let current_idx = chapters::current_chapter(&list, position.get() * 1000.0).map(|(idx, _)| idx);
+            let seek_to = seek_to.clone();
             ui::menu_group(
                 list.into_iter()
                     .enumerate()
@@ -2785,6 +3130,7 @@ fn chapters_sheet(
                         let start_ms = ch.start_ms;
                         let stamp = clock(start_ms / 1000.0);
                         let on = current_idx == Some(idx);
+                        let seek_to = seek_to.clone();
                         ui::menu_choice_checked(ch.name, Some(stamp), on, move || {
                             let target_ms = clamp_chapter_seek_ms(start_ms, duration.get_untracked());
                             position.set(target_ms / 1000.0);
@@ -2796,6 +3142,257 @@ fn chapters_sheet(
                     .collect(),
             )
             .into_element()
+        })
+    })
+}
+
+/// Watch Together / SyncPlay room sheet: join an active group, create a new room, or leave the
+/// current synced room.
+fn sync_room_sheet(
+    open: Signal<bool>,
+    srv: std::sync::Arc<crate::server::JellyfinServer>,
+    server_addr: String,
+    user_id: uuid::Uuid,
+    started: Signal<bool>,
+    report_sync_ready: impl Fn(Option<f64>, Option<String>) + Clone + 'static,
+) -> impl IntoElement {
+    let room_name = signal(String::new());
+    let status_msg = signal(None::<String>);
+    let refresh_gen = signal(0u64);
+    let busy = signal(false);
+    let sync_unsupported = signal(false);
+
+    let groups_res = resource(
+        move || open.get().then(|| refresh_gen.get()),
+        {
+            let srv = srv.clone();
+            move |_, _| {
+                let srv = srv.clone();
+                async move {
+                    match srv.sync_play_list().await {
+                        Ok(groups) => Ok(groups),
+                        Err(err) => {
+                            let msg = err.to_string();
+                            if msg == sync_room::SYNC_PLAY_UNAVAILABLE_MSG {
+                                sync_unsupported.set(true);
+                            }
+                            Err(msg)
+                        }
+                    }
+                }
+            }
+        },
+    );
+
+    ui::sheet(open, "Watch Together", move || {
+        let srv = srv.clone();
+        let server_addr = server_addr.clone();
+        let report_sync_ready = report_sync_ready.clone();
+        dynamic(move || {
+            let srv = srv.clone();
+            let server_addr = server_addr.clone();
+            let report_sync_ready = report_sync_ready.clone();
+            if let Some(active) = sync_room::active_room(&server_addr, user_id) {
+                let leave_srv = srv.clone();
+                let participants_line = if active.participants.is_empty() {
+                    "You are in this room.".to_owned()
+                } else {
+                    format!("Watching: {}", active.participants.join(", "))
+                };
+                return view()
+                    .gap_3()
+                    .child(ui::menu_heading(active.name.clone()))
+                    .child(ui::menu_note(format!("Status: {} · {participants_line}", active.state)))
+                    .child(ui::text_button(
+                        ui::Variant::Secondary,
+                        ui::Size::Regular,
+                        Phosphor::SignOut,
+                        "Leave room",
+                        move || {
+                            if busy.get_untracked() {
+                                return;
+                            }
+                            busy.set(true);
+                            status_msg.set(None);
+                            let srv = leave_srv.clone();
+                            spawn(async move {
+                                let res = srv.sync_play_leave().await;
+                                sync_room::clear_active_room();
+                                busy.set(false);
+                                if let Err(err) = res {
+                                    status_msg.set(Some(err.to_string()));
+                                }
+                                refresh_gen.update(|g| *g = g.wrapping_add(1));
+                            });
+                        },
+                    ))
+                    .child(when(
+                        move || status_msg.with(Option::is_some),
+                        move || ui::menu_note(move || SharedString::from(status_msg.get().unwrap_or_default())),
+                    ))
+                    .into_element();
+            }
+
+            let unsupported = sync_unsupported.get() || groups_res.error().as_deref() == Some(sync_room::SYNC_PLAY_UNAVAILABLE_MSG);
+            if unsupported {
+                return view()
+                    .gap_3()
+                    .child(ui::menu_note(sync_room::SYNC_PLAY_UNAVAILABLE_MSG))
+                    .into_element();
+            }
+
+            let create_srv = srv.clone();
+            let create_addr = server_addr.clone();
+            let create_ready = report_sync_ready.clone();
+            let create_room = move |raw: &str| {
+                if busy.get_untracked() || sync_unsupported.get_untracked() {
+                    return;
+                }
+                let Some(clean) = sync_room::sanitize_room_name(raw) else {
+                    status_msg.set(Some("Enter a room name (1–48 characters).".to_owned()));
+                    return;
+                };
+                busy.set(true);
+                status_msg.set(None);
+                let srv = create_srv.clone();
+                let addr = create_addr.clone();
+                let ready = create_ready.clone();
+                spawn(async move {
+                    match srv.sync_play_new(&clean).await {
+                        Ok(created_group) => {
+                            room_name.set(String::new());
+                            // Prefer the exact `GroupInfoDto` returned by `POST /SyncPlay/New`
+                            // (with server-assigned `GroupId`); otherwise wait for WS `GroupJoined`
+                            // or match a unique list entry containing the current user.
+                            let resolved = created_group.or_else(|| None);
+                            let final_group = match resolved {
+                                Some(group) => Some(group),
+                                None => srv.sync_play_list().await.ok().and_then(|list| {
+                                    let matches: Vec<_> = list
+                                        .into_iter()
+                                        .filter(|g| {
+                                            g.name == clean
+                                                && g.participants
+                                                    .iter()
+                                                    .any(|p| p.eq_ignore_ascii_case(&srv.username))
+                                        })
+                                        .collect();
+                                    (matches.len() == 1).then(|| matches.into_iter().next()).flatten()
+                                }),
+                            };
+                            if let Some(group) = final_group
+                                && sync_room::active_room_untracked(&addr, user_id).is_none()
+                            {
+                                sync_room::set_active_room(&addr, user_id, group);
+                            }
+                            if started.get_untracked() {
+                                ready(None, None);
+                            }
+                            refresh_gen.update(|g| *g = g.wrapping_add(1));
+                        }
+                        Err(err) => {
+                            let msg = err.to_string();
+                            if msg == sync_room::SYNC_PLAY_UNAVAILABLE_MSG {
+                                sync_unsupported.set(true);
+                            }
+                            status_msg.set(Some(msg));
+                        }
+                    }
+                    busy.set(false);
+                });
+            };
+            let create_from_btn = create_room.clone();
+
+            let list_body: AnyElement = match (groups_res.get(), groups_res.error()) {
+                (_, Some(err)) => ui::menu_note(err).into_element(),
+                (Some(groups), _) if groups.is_empty() => {
+                    let note = if crate::account::is_remux() {
+                        sync_room::SYNC_PLAY_UNAVAILABLE_MSG
+                    } else {
+                        "No active Watch Together rooms yet. Create one below to watch in sync."
+                    };
+                    ui::menu_note(note).into_element()
+                }
+                (Some(groups), _) => {
+                    let join_srv = srv.clone();
+                    let join_addr = server_addr.clone();
+                    let join_ready = report_sync_ready.clone();
+                    view()
+                        .gap_2()
+                        .child(ui::menu_heading("Active rooms"))
+                        .child(ui::menu_group(
+                            groups
+                                .into_iter()
+                                .map(|group| {
+                                    let srv = join_srv.clone();
+                                    let addr = join_addr.clone();
+                                    let ready = join_ready.clone();
+                                    let detail = if group.participants.is_empty() {
+                                        group.state.clone()
+                                    } else {
+                                        format!("{} · {}", group.state, group.participants.join(", "))
+                                    };
+                                    let label = format!("{} ({detail})", group.name);
+                                    ui::menu_row(Some(Phosphor::Users), label, true, move || {
+                                        if busy.get_untracked() || sync_unsupported.get_untracked() {
+                                            return;
+                                        }
+                                        busy.set(true);
+                                        status_msg.set(None);
+                                        let srv = srv.clone();
+                                        let addr = addr.clone();
+                                        let ready = ready.clone();
+                                        let chosen = group.clone();
+                                        spawn(async move {
+                                            match srv.sync_play_join(&chosen.id).await {
+                                                Ok(()) => {
+                                                    sync_room::set_active_room(&addr, user_id, chosen);
+                                                    if started.get_untracked() {
+                                                        ready(None, None);
+                                                    }
+                                                    open.set(false);
+                                                }
+                                                Err(err) => {
+                                                    let msg = err.to_string();
+                                                    if msg == sync_room::SYNC_PLAY_UNAVAILABLE_MSG {
+                                                        sync_unsupported.set(true);
+                                                    }
+                                                    status_msg.set(Some(msg));
+                                                }
+                                            }
+                                            busy.set(false);
+                                        });
+                                    })
+                                })
+                                .collect(),
+                        ))
+                        .into_element()
+                }
+                _ => view().items_center().py_4().child(ui::spinner()).into_element(),
+            };
+
+            let server_unavailable = groups_res.error().is_some() || sync_unsupported.get();
+            view()
+                .gap_3()
+                .child(list_body)
+                .child((!server_unavailable).then(move || {
+                    view()
+                        .gap_2()
+                        .child(ui::menu_heading("Create room"))
+                        .child(ui::field(room_name, "Room name (e.g. Movie Night)", create_room))
+                        .child(ui::text_button(
+                            ui::Variant::Primary,
+                            ui::Size::Regular,
+                            Phosphor::Users,
+                            move || SharedString::from(if busy.get() { "Creating…" } else { "Create room" }),
+                            move || create_from_btn(&room_name.get_untracked()),
+                        ))
+                }))
+                .child(when(
+                    move || status_msg.with(Option::is_some),
+                    move || ui::menu_note(move || SharedString::from(status_msg.get().unwrap_or_default())),
+                ))
+                .into_element()
         })
     })
 }
@@ -2872,7 +3469,7 @@ fn seek_bar(
     chapters_list: Memo<Vec<Chapter>>,
     trickplay_info: Memo<Option<TrickplayInfo>>,
     trickplay_ctx: (String, uuid::Uuid, uuid::Uuid, String),
-    seek_to: impl Fn(f64) + Copy + 'static,
+    seek_to: impl Fn(f64) + Clone + 'static,
     me: ElementRef,
     show_controls: impl Fn() + Copy + 'static,
 ) -> impl IntoElement {
@@ -3169,6 +3766,7 @@ fn options_sheet(
     stats_open: Signal<bool>,
     shortcuts_open: Signal<bool>,
     chapters_open: Signal<bool>,
+    sync_room_open: Signal<bool>,
     chapters_list: Memo<Vec<Chapter>>,
     rate: Signal<f64>,
     set_manual_rate: impl Fn(f64) + Copy + 'static,
@@ -3224,6 +3822,10 @@ fn options_sheet(
                         chapters_open.set(true);
                     }));
                 }
+                rows.push(ui::menu_row(Some(Phosphor::Users), "Watch Together", true, move || {
+                    open.set(false);
+                    sync_room_open.set(true);
+                }));
                 if has_keyboard() {
                     rows.push(ui::menu_row(Some(Phosphor::Keyboard), "Keyboard shortcuts", true, move || {
                         open.set(false);

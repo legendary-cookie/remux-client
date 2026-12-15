@@ -13,9 +13,12 @@
 
 #[cfg(target_os = "android")]
 pub mod android;
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+pub mod desktop;
 
 use std::cell::Cell;
 use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
@@ -30,6 +33,7 @@ use crate::player::stream::ResolvedStream;
 use crate::sdks::{self, PlayMethod};
 use crate::server::JellyfinServer;
 use crate::session::store;
+use crate::settings::DownloadQuality;
 
 const KEY: &str = "remux_downloads";
 
@@ -81,7 +85,7 @@ impl Download {
 
     /// The video file.
     fn file(&self) -> String {
-        format!("{}/video", self.folder)
+        Path::new(&self.folder).join("video").to_string_lossy().into_owned()
     }
 
     /// How far it is, in words: "1.2 GB", "42% of 1.2 GB", "Waiting for Wi-Fi".
@@ -108,6 +112,131 @@ impl Download {
 pub fn size(bytes: u64) -> String {
     let gb = bytes as f64 / 1e9;
     if gb >= 1.0 { format!("{gb:.1} GB") } else { format!("{:.0} MB", bytes as f64 / 1e6) }
+}
+
+/// Strictly builds a UUID-named item folder directly under `root` (zero path traversal).
+pub fn safe_item_folder(root: &Path, id: Uuid) -> PathBuf {
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+    {
+        desktop::safe_item_folder(root, id)
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+    {
+        root.join(id.simple().to_string())
+    }
+}
+
+/// Total local bytes occupied by completed downloads.
+pub fn total_downloaded_bytes(items: &[Download]) -> u64 {
+    items
+        .iter()
+        .filter(|download| download.state == State::Done)
+        .map(|download| download.total.max(download.bytes))
+        .fold(0u64, u64::saturating_add)
+}
+
+/// Selects up to `count` unwatched episodes strictly after `current_id` that are not already
+/// downloaded (or in progress).
+pub fn select_smart_next_episodes(
+    episodes: &[Media],
+    current_id: Uuid,
+    count: usize,
+    already_downloaded: &HashSet<Uuid>,
+) -> Vec<Media> {
+    if count == 0 {
+        return Vec::new();
+    }
+    let Some(pos) = episodes.iter().position(|ep| ep.id == current_id) else {
+        return Vec::new();
+    };
+    episodes[pos + 1..]
+        .iter()
+        .filter(|ep| !ep.is_watched() && !already_downloaded.contains(&ep.id))
+        .take(count)
+        .cloned()
+        .collect()
+}
+
+fn file_url(path: &Path) -> String {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Ok(url) = url::Url::from_file_path(path) {
+        return url.to_string();
+    }
+    format!("file://{}", path.to_string_lossy().replace('\\', "/"))
+}
+
+const DOWNLOAD_AUDIO_BITRATE_BPS: i32 = 192_000;
+
+fn build_download_stream_url(
+    base: &url::Url,
+    token: &str,
+    item_id: Uuid,
+    source_id: Uuid,
+    quality: DownloadQuality,
+) -> url::Url {
+    match (quality.max_bitrate_bps(), quality.max_height()) {
+        (None, None) => sdks::video_stream_url(
+            base,
+            item_id,
+            &sdks::VideoStreamQuery {
+                static_: Some(true),
+                media_source_id: Some(source_id),
+                ..Default::default()
+            },
+            Some(token),
+        ),
+        (bitrate, height) => {
+            let mut url = base
+                .join(&format!("Videos/{}/stream", item_id.simple()))
+                .unwrap_or_else(|_| base.clone());
+            url.set_query(None);
+            {
+                let mut pairs = url.query_pairs_mut();
+                pairs
+                    .append_pair("static", "false")
+                    .append_pair("mediaSourceId", &source_id.simple().to_string())
+                    .append_pair("videoCodec", "h264")
+                    .append_pair("audioCodec", "aac")
+                    .append_pair("container", "mp4")
+                    .append_pair("AudioBitRate", &DOWNLOAD_AUDIO_BITRATE_BPS.to_string());
+                if let Some(total_bps) = bitrate {
+                    let video_bps = total_bps.saturating_sub(DOWNLOAD_AUDIO_BITRATE_BPS).max(500_000);
+                    pairs.append_pair("VideoBitRate", &video_bps.to_string());
+                }
+                if let Some(h) = height {
+                    pairs.append_pair("MaxHeight", &h.to_string());
+                }
+                pairs.append_pair("api_key", token);
+            }
+            url
+        }
+    }
+}
+
+fn download_stream_url(
+    server: &JellyfinServer,
+    item_id: Uuid,
+    source_id: Uuid,
+    quality: DownloadQuality,
+) -> url::Url {
+    let base = url::Url::parse(&format!("{}/", server.address().trim_end_matches('/')))
+        .unwrap_or_else(|_| server.direct_stream_url(item_id, source_id));
+    build_download_stream_url(&base, server.token(), item_id, source_id, quality)
+}
+
+fn fetch_with_origin_headers(raw_url: &str) -> nsh_core::platform::HttpRequest {
+    let mut request = nsh_core::platform::HttpRequest::new("GET", raw_url);
+    if let Ok(parsed) = url::Url::parse(raw_url) {
+        let cfg = untracked(crate::settings::settings);
+        for (name, value) in crate::sdks::headers_for_origin(
+            &parsed,
+            cfg.custom_headers_origin.as_deref(),
+            &cfg.custom_headers,
+        ) {
+            request = request.header(name, value);
+        }
+    }
+    request
 }
 
 #[derive(Clone, Default, PartialEq)]
@@ -138,9 +267,27 @@ pub fn set_dir(dir: String) {
     }
 }
 
-/// Whether this device downloads: a phone or tablet on Android (not a TV).
+/// Whether this device supports local offline downloads (Android phone/tablet and desktop, not TV/web).
 pub fn available() -> bool {
-    cfg!(target_os = "android") && !crate::ui::tokens::is_tv()
+    cfg!(any(
+        target_os = "android",
+        target_os = "windows",
+        target_os = "linux",
+        target_os = "macos"
+    )) && !crate::ui::tokens::is_tv()
+}
+
+fn download_root() -> Result<PathBuf> {
+    if let Some(dir) = DIR.get() {
+        return Ok(PathBuf::from(dir));
+    }
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+    {
+        let dir = DIR.get_or_init(|| desktop::downloads_root_dir().to_string_lossy().into_owned());
+        return Ok(PathBuf::from(dir));
+    }
+    #[allow(unreachable_code)]
+    Err(anyhow!("this device has no storage for downloads"))
 }
 
 /// The list, read from storage the first time.
@@ -198,14 +345,16 @@ pub fn playable(id: Uuid) -> Option<(Media, ResolvedStream)> {
 }
 
 /// The element the Android commands go to (the shell's `remux.downloads`).
+#[cfg(target_os = "android")]
 #[derive(Clone, Copy, Default)]
 struct Host(Option<ElementRef>);
 
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+#[cfg(target_os = "android")]
 pub fn attach(host: ElementRef) {
     global::<Host>().set(Host(Some(host)));
 }
 
+#[cfg(target_os = "android")]
 fn command(name: &str, args: serde_json::Value) {
     match global::<Host>().get_untracked() {
         Host(Some(host)) => host.command(name, args),
@@ -213,8 +362,33 @@ fn command(name: &str, args: serde_json::Value) {
     }
 }
 
-/// The element of the Android component, which the commands go to and how far the downloads
-/// are comes from: once in the shell (and in the offline screen).
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+static DESKTOP_RECONCILED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+fn reconcile_interrupted_desktop_downloads() {
+    if DESKTOP_RECONCILED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    desktop::cleanup_orphaned_part_files(&desktop::downloads_root_dir());
+    let has_stale = list().with_untracked(|list| {
+        list.0.iter().any(|dl| {
+            matches!(dl.state, State::Queued | State::Running | State::Waiting(_))
+        })
+    });
+    if has_stale {
+        change(|downloads| {
+            for dl in downloads.iter_mut() {
+                if matches!(dl.state, State::Queued | State::Running | State::Waiting(_)) {
+                    dl.state = State::Failed("Interrupted when Remux closed".into());
+                }
+            }
+        });
+    }
+}
+
+/// The download host mounted once in the shell (and offline screen): Android's DownloadManager
+/// component on Android, or the desktop progress event drainer on Windows/macOS/Linux.
 pub fn host() -> AnyElement {
     #[cfg(target_os = "android")]
     {
@@ -240,7 +414,31 @@ pub fn host() -> AnyElement {
             })
             .into_element()
     }
-    #[cfg(not(target_os = "android"))]
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+    {
+        if available() {
+            reconcile_interrupted_desktop_downloads();
+            let owner = Owner::current();
+            spawn(async move {
+                loop {
+                    timer(std::time::Duration::from_millis(250)).await;
+                    if !owner.is_live() {
+                        break;
+                    }
+                    let events = desktop::drain_events();
+                    if !events.is_empty() {
+                        owner.run(|| {
+                            for ev in events {
+                                on_desktop_progress(ev.item_id, ev.job_id, ev.progress);
+                            }
+                        });
+                    }
+                }
+            });
+        }
+        view().into_element()
+    }
+    #[cfg(not(any(target_os = "android", target_os = "windows", target_os = "linux", target_os = "macos")))]
     {
         view().into_element()
     }
@@ -275,7 +473,7 @@ pub async fn start(server: Arc<JellyfinServer>, media: Media, version: Option<Uu
     let Some(_in_flight) = try_begin_download(media.id) else {
         return Ok(());
     };
-    let dir = DIR.get().ok_or_else(|| anyhow!("this device has no storage for downloads"))?;
+    let root = download_root()?;
     let item = server.item_dto(media.id).await?.ok_or_else(|| anyhow!("the server does not know it"))?;
     let full = Media::try_from(item.clone())?;
     // The version chosen, else the server's first.
@@ -288,16 +486,22 @@ pub async fn start(server: Arc<JellyfinServer>, media: Media, version: Option<Uu
     let capabilities = crate::capabilities::Capabilities::detect();
     let resolved = crate::player::stream::resolve(&server, &full, Some(&source), &capabilities, None, None, false).await?;
 
-    let folder = format!("{dir}/{}", media.id.simple());
-    // What a failed one left: drop any old DownloadManager job before deleting its folder.
+    let folder_path = safe_item_folder(&root, media.id);
+    let folder = folder_path.to_string_lossy().into_owned();
+    // What a failed one left: drop any old download job before deleting its folder.
     if let Some(old_job) = untracked(|| of(media.id))
         .filter(|download| matches!(download.state, State::Failed(_)) && download.job >= 0)
         .map(|download| download.job)
     {
+        #[cfg(target_os = "android")]
         command("remove", serde_json::json!({ "job": old_job }));
+        #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+        desktop::cancel_job(old_job);
+        #[cfg(not(any(target_os = "android", target_os = "windows", target_os = "linux", target_os = "macos")))]
+        let _ = old_job;
     }
-    let _ = std::fs::remove_dir_all(&folder);
-    std::fs::create_dir_all(&folder)?;
+    let _ = std::fs::remove_dir_all(&folder_path);
+    std::fs::create_dir_all(&folder_path)?;
 
     // The subtitles the server makes, as files; one that does not come is left out. A picture
     // one the server would draw into the video can't be had of the file.
@@ -307,9 +511,9 @@ pub async fn start(server: Arc<JellyfinServer>, media: Media, version: Option<Uu
             continue;
         }
         if !track.url.is_empty() {
-            let path = format!("{folder}/subtitle-{}.vtt", track.index);
-            match fetch(track.url.as_str()).await {
-                Ok(response) if response.ok() && std::fs::write(&path, &response.body).is_ok() => track.url = format!("file://{path}"),
+            let path = folder_path.join(format!("subtitle-{}.vtt", track.index));
+            match fetch(fetch_with_origin_headers(track.url.as_str())).await {
+                Ok(response) if response.ok() && std::fs::write(&path, &response.body).is_ok() => track.url = file_url(&path),
                 Ok(response) => {
                     log::warn!("download {}: subtitle {}: HTTP {}", media.id, track.index, response.status());
                     continue;
@@ -327,19 +531,19 @@ pub async fn start(server: Arc<JellyfinServer>, media: Media, version: Option<Uu
     let picture_url = if full.media_type == MediaType::Episode { server.still_url(&full, 480) } else { server.image_url_at(&full, ImageType::Poster, 300) };
     let mut picture = None;
     if let Some(url) = picture_url {
-        let path = format!("{folder}/picture.jpg");
-        if let Ok(response) = fetch(url.as_str()).await {
+        let path = folder_path.join("picture.jpg");
+        if let Ok(response) = fetch(fetch_with_origin_headers(url.as_str())).await {
             if response.ok() && std::fs::write(&path, &response.body).is_ok() {
-                picture = Some(format!("file://{path}"));
+                picture = Some(file_url(&path));
             }
         }
     }
 
-    let file = format!("{folder}/video");
+    let video_path = folder_path.join("video");
     let dolby_vision = source.media_streams.iter().any(|stream| stream.type_ == crate::media::MediaStreamType::Video && stream.dv_profile.is_some());
     let audio = resolved.audio_tracks.first().map(|track| track.index);
     let stream = ResolvedStream {
-        url: format!("file://{file}"),
+        url: file_url(&video_path),
         kind: StreamKind::Direct,
         method: PlayMethod::DirectPlay,
         play_session_id: None,
@@ -351,6 +555,22 @@ pub async fn start(server: Arc<JellyfinServer>, media: Media, version: Option<Uu
         source_id: source.id,
         ..resolved
     };
+
+    let current_settings = untracked(crate::settings::settings);
+    let target_url = download_stream_url(&server, media.id, source.id, current_settings.download_quality);
+
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+    let job_id = {
+        let headers = crate::sdks::headers_for_origin(
+            &target_url,
+            current_settings.custom_headers_origin.as_deref(),
+            &current_settings.custom_headers,
+        );
+        desktop::enqueue_item_job(media.id, target_url.to_string(), video_path.clone(), headers)
+    };
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+    let job_id = -1i64;
+
     let download = Download {
         id: media.id,
         user_id: server.user_id(),
@@ -358,7 +578,7 @@ pub async fn start(server: Arc<JellyfinServer>, media: Media, version: Option<Uu
         stream,
         folder,
         picture,
-        job: -1,
+        job: job_id,
         state: State::Queued,
         bytes: 0,
         total: 0,
@@ -369,21 +589,28 @@ pub async fn start(server: Arc<JellyfinServer>, media: Media, version: Option<Uu
         downloads.retain(|other| other.id != media.id);
         downloads.push(download);
     });
-    let description = match (&full.series_name, full.season_number, full.index_number) {
-        (Some(show), Some(season), Some(episode)) => format!("{show} · S{season}E{episode}"),
-        _ => "Remux".into(),
-    };
-    command(
-        "enqueue",
-        serde_json::json!({
-            "item": media.id.to_string(),
-            "url": server.direct_stream_url(media.id, source.id).to_string(),
-            "path": file,
-            "title": full.title,
-            "description": description,
-            "wifiOnly": !crate::settings::settings().downloads_on_mobile_data,
-        }),
-    );
+
+    #[cfg(target_os = "android")]
+    {
+        let description = match (&full.series_name, full.season_number, full.index_number) {
+            (Some(show), Some(season), Some(episode)) => format!("{show} · S{season}E{episode}"),
+            _ => "Remux".into(),
+        };
+        command(
+            "enqueue",
+            serde_json::json!({
+                "item": media.id.to_string(),
+                "url": target_url.to_string(),
+                "path": video_path.to_string_lossy().into_owned(),
+                "title": full.title,
+                "description": description,
+                "wifiOnly": !current_settings.downloads_on_mobile_data,
+            }),
+        );
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = (&target_url, &video_path);
+
     Ok(())
 }
 
@@ -476,16 +703,106 @@ pub fn on_state(data: &serde_json::Value) {
     }
 }
 
+/// Applies a progress update from the desktop streaming downloader on the UI thread.
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+pub fn on_desktop_progress(item_id: Uuid, job_id: i64, progress: desktop::DesktopProgress) {
+    let list = list();
+    let mut next = list.with_untracked(|list| list.0.clone());
+    let Some(download) = next.iter_mut().find(|dl| dl.id == item_id && dl.job == job_id) else {
+        return;
+    };
+    let (new_state, new_bytes, new_total) = match progress {
+        desktop::DesktopProgress::Running { bytes, total } => (State::Running, bytes, total),
+        desktop::DesktopProgress::Done { bytes, total } => (State::Done, bytes, total.max(bytes)),
+        desktop::DesktopProgress::Failed { reason } => (State::Failed(reason), download.bytes, download.total),
+        desktop::DesktopProgress::Cancelled => return,
+    };
+    let state_changed = download.state != new_state;
+    if state_changed || download.bytes != new_bytes || download.total != new_total {
+        download.state = new_state;
+        download.bytes = new_bytes;
+        download.total = new_total;
+        if state_changed {
+            save(&next);
+        }
+        list.set(List(next));
+    }
+}
+
 /// Takes the download of `id` away: the file stops coming, and its files go.
 pub fn remove(id: Uuid) {
     let Some(download) = untracked(|| of(id)) else { return };
     if download.job >= 0 {
+        #[cfg(target_os = "android")]
         command("remove", serde_json::json!({ "job": download.job }));
+        #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+        desktop::cancel_job(download.job);
     }
     if let Err(error) = std::fs::remove_dir_all(&download.folder) {
         log::warn!("download {id}: could not delete its files: {error}");
     }
     change(|downloads| downloads.retain(|other| other.id != id));
+}
+
+/// Removes a completed local download owned by `owner_user_id` when `auto_delete_watched_downloads`
+/// is enabled. Never deletes another account's download.
+pub fn cleanup_watched_download(item_id: Uuid, owner_user_id: Uuid) {
+    if !untracked(crate::settings::settings).auto_delete_watched_downloads {
+        return;
+    }
+    if untracked(|| of(item_id))
+        .is_some_and(|dl| dl.user_id == owner_user_id && dl.state == State::Done)
+    {
+        log::info!("smart downloads: auto-deleting watched download {item_id}");
+        remove(item_id);
+    }
+}
+
+/// Automatically downloads up to `smart_download_next_episodes` upcoming unwatched episodes after
+/// finishing `finished_episode`.
+pub async fn trigger_smart_downloads(server: Arc<JellyfinServer>, finished_episode: Media) {
+    if !available() || finished_episode.media_type != MediaType::Episode {
+        return;
+    }
+    let count = untracked(crate::settings::settings).smart_download_next_episodes as usize;
+    if count == 0 {
+        return;
+    }
+    let Some(series_id) = finished_episode.series_id else {
+        return;
+    };
+    if !server.can_download().await {
+        return;
+    }
+    let Ok(res) = server
+        .api()
+        .execute(sdks::GetEpisodes {
+            series_id,
+            query: sdks::GetItemsQuery {
+                user_id: Some(server.user_id()),
+                start_item_id: Some(finished_episode.id),
+                limit: Some((count as u32).saturating_mul(3).max(10)),
+                fields: Some(vec![sdks::ItemFields::MediaSources]),
+                ..Default::default()
+            },
+        })
+        .await
+    else {
+        return;
+    };
+    let episodes: Vec<Media> = res.items.into_iter().filter_map(|dto| Media::try_from(dto).ok()).collect();
+    let already_downloaded: HashSet<Uuid> = untracked(all)
+        .into_iter()
+        .filter(|dl| !matches!(dl.state, State::Failed(_)))
+        .map(|dl| dl.id)
+        .collect();
+    let targets = select_smart_next_episodes(&episodes, finished_episode.id, count, &already_downloaded);
+    for ep in targets {
+        let ep_id = ep.id;
+        if let Err(err) = start(server.clone(), ep, None).await {
+            log::warn!("smart downloads: could not start episode {ep_id}: {err}");
+        }
+    }
 }
 
 /// Whether any download has offline progress waiting to be told to the server.
@@ -696,5 +1013,139 @@ mod tests {
         cfg.environment.idiom = Idiom::Desktop;
         let mut app = Headless::start(cfg).unwrap();
         assert!(app.wait_for("throttled-ok").is_ok());
+    }
+
+    #[test]
+    fn total_downloaded_bytes_counts_only_completed_items() {
+        let mut done_a = dummy_download(Uuid::new_v4(), State::Done);
+        done_a.bytes = 1_500_000_000;
+        done_a.total = 1_500_000_000;
+
+        let mut done_b = dummy_download(Uuid::new_v4(), State::Done);
+        done_b.bytes = 2_000_000_000;
+        done_b.total = 0; // total unknown -> falls back to bytes
+
+        let mut running = dummy_download(Uuid::new_v4(), State::Running);
+        running.bytes = 500_000_000;
+        running.total = 3_000_000_000;
+
+        let mut failed = dummy_download(Uuid::new_v4(), State::Failed("err".into()));
+        failed.bytes = 999_000_000;
+        failed.total = 999_000_000;
+
+        assert_eq!(total_downloaded_bytes(&[done_a, done_b, running, failed]), 3_500_000_000);
+        assert_eq!(total_downloaded_bytes(&[]), 0);
+    }
+
+    #[test]
+    fn select_smart_next_episodes_picks_unwatched_not_downloaded_after_current() {
+        fn make_ep(id: Uuid, index: u32, played: bool) -> Media {
+            let dto: sdks::BaseItemDto = serde_json::from_value(serde_json::json!({
+                "Id": id,
+                "Name": format!("Episode {index}"),
+                "Type": "Episode",
+                "ParentIndexNumber": 1,
+                "IndexNumber": index,
+                "UserData": { "Played": played }
+            }))
+            .unwrap();
+            Media::try_from(dto).unwrap()
+        }
+
+        let e1 = Uuid::new_v4();
+        let e2 = Uuid::new_v4();
+        let e3 = Uuid::new_v4();
+        let e4 = Uuid::new_v4();
+        let e5 = Uuid::new_v4();
+        let e6 = Uuid::new_v4();
+        let episodes = vec![
+            make_ep(e1, 1, false), // before current -> ignored
+            make_ep(e2, 2, true),  // current
+            make_ep(e3, 3, true),  // watched -> skipped
+            make_ep(e4, 4, false), // already downloaded -> skipped
+            make_ep(e5, 5, false), // picked #1
+            make_ep(e6, 6, false), // picked #2
+        ];
+        let mut existing = HashSet::new();
+        existing.insert(e4);
+
+        let picked = select_smart_next_episodes(&episodes, e2, 2, &existing);
+        let picked_ids: Vec<Uuid> = picked.into_iter().map(|m| m.id).collect();
+        assert_eq!(picked_ids, vec![e5, e6]);
+
+        // count == 0 or unknown current_id -> empty
+        assert!(select_smart_next_episodes(&episodes, e2, 0, &existing).is_empty());
+        assert!(select_smart_next_episodes(&episodes, Uuid::new_v4(), 3, &existing).is_empty());
+    }
+
+    #[test]
+    fn safe_item_folder_uses_strict_uuid_subdirectory() {
+        let root = Path::new("/tmp/remux-downloads");
+        let id = Uuid::parse_str("12345678-1234-5678-9abc-def012345678").unwrap();
+        let folder = safe_item_folder(root, id);
+        assert_eq!(folder.parent(), Some(root));
+        assert_eq!(
+            folder.file_name().and_then(|s| s.to_str()),
+            Some("12345678123456789abcdef012345678")
+        );
+    }
+
+    #[test]
+    fn download_stream_url_uses_video_bitrate_audio_bitrate_and_max_height_for_presets() {
+        let base = url::Url::parse("https://media.example/").unwrap();
+        let item_id = Uuid::new_v4();
+        let source_id = Uuid::new_v4();
+
+        // Original uses direct stream (`Static=true`).
+        let orig = build_download_stream_url(&base, "tok-abc", item_id, source_id, DownloadQuality::Original);
+        let orig_pairs: std::collections::HashMap<_, _> = orig.query_pairs().into_owned().collect();
+        assert_eq!(orig_pairs.get("Static").map(String::as_str), Some("true"));
+
+        // Non-original uses VideoBitRate + AudioBitRate=192000 + MaxHeight (not maxStreamingBitrate).
+        let hd720 = build_download_stream_url(&base, "tok-abc", item_id, source_id, DownloadQuality::Hd720);
+        let q: std::collections::HashMap<_, _> = hd720.query_pairs().into_owned().collect();
+        assert_eq!(q.get("static").map(String::as_str), Some("false"));
+        assert_eq!(q.get("VideoBitRate").map(String::as_str), Some("5808000"));
+        assert_eq!(q.get("AudioBitRate").map(String::as_str), Some("192000"));
+        assert_eq!(q.get("MaxHeight").map(String::as_str), Some("720"));
+        assert!(!q.contains_key("maxStreamingBitrate"));
+    }
+
+    #[test]
+    fn cleanup_watched_download_is_strictly_owner_scoped() {
+        use nsh_core::platform::{Idiom, Os};
+        use nsh_core::prelude::{IntoElement, component, text};
+        use nsh_engine::EngineConfig;
+        use nsh_testing::{Headless, windowed_root};
+
+        #[component]
+        fn Dummy() -> impl IntoElement {
+            let item_id = Uuid::new_v4();
+            let user_a = Uuid::new_v4();
+            let user_b = Uuid::new_v4();
+            let mut dl = dummy_download(item_id, State::Done);
+            dl.user_id = user_a;
+            super::list().set(List(vec![dl]));
+
+            crate::settings::update(|s| s.auto_delete_watched_downloads = true);
+
+            // User B finishing the title must NOT delete User A's download.
+            cleanup_watched_download(item_id, user_b);
+            let kept_for_user_a = of(item_id).is_some();
+
+            // User A finishing the title DOES delete User A's completed download.
+            cleanup_watched_download(item_id, user_a);
+            let removed_for_owner = of(item_id).is_none();
+
+            crate::settings::update(|s| s.auto_delete_watched_downloads = false);
+
+            text(if kept_for_user_a && removed_for_owner { "owner-ok" } else { "owner-fail" })
+        }
+
+        let mut cfg = EngineConfig::new(windowed_root::<Dummy>());
+        cfg.environment.os = Os::Web;
+        cfg.environment.idiom = Idiom::Desktop;
+        let mut app = Headless::start(cfg).unwrap();
+        assert!(app.wait_for("owner-ok").is_ok());
     }
 }

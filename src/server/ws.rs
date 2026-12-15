@@ -9,6 +9,8 @@ use nsh_core::prelude::*;
 use serde_json::Value;
 use uuid::Uuid;
 
+use crate::player::sync_room::{self, SyncCommand, SyncGroupUpdate, SyncSession};
+
 /// Default client KeepAlive heartbeat interval when the server does not send `ForceKeepAlive`.
 const DEFAULT_KEEPALIVE_SECS: u64 = 30;
 /// Minimum heartbeat interval enforced on server-requested `ForceKeepAlive` timeouts (seconds).
@@ -17,12 +19,14 @@ const MIN_KEEPALIVE_SECS: u64 = 5;
 const KEEPALIVE_PAYLOAD: &str = r#"{"MessageType":"KeepAlive"}"#;
 
 /// Parsed server-push WebSocket events relevant to client state.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum ServerEvent {
     KeepAlive,
     ForceKeepAlive(u64),
     UserDataChanged(Vec<Uuid>),
     LibraryChanged(Vec<Uuid>),
+    SyncPlayCommand(SyncCommand),
+    SyncPlayGroupUpdate(SyncGroupUpdate),
 }
 
 /// Builds a `ws://` or `wss://` Jellyfin/Remux `/socket` URL from an HTTP(S) server base URL.
@@ -73,6 +77,166 @@ fn collect_uuids(values: Option<&Value>, out: &mut Vec<Uuid>, seen: &mut HashSet
     }
 }
 
+fn ticks_to_ms(value: Option<&Value>) -> Option<f64> {
+    let ticks = value?.as_i64()?;
+    (ticks >= 0).then(|| ticks as f64 / 10_000.0)
+}
+
+fn parse_sync_play_command(data: &Value) -> Option<SyncCommand> {
+    let command = data
+        .get("Command")
+        .or_else(|| data.get("command"))
+        .and_then(Value::as_str)?
+        .trim();
+    let group_id = data
+        .get("GroupId")
+        .or_else(|| data.get("groupId"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let position_ms = ticks_to_ms(data.get("PositionTicks").or_else(|| data.get("positionTicks")));
+    let when_ms = data
+        .get("When")
+        .or_else(|| data.get("when"))
+        .and_then(Value::as_str)
+        .and_then(sync_room::parse_rfc3339_ms);
+    match command.to_ascii_lowercase().as_str() {
+        "unpause" | "play" => Some(SyncCommand::Play {
+            group_id,
+            position_ms,
+            when_ms,
+        }),
+        "pause" => Some(SyncCommand::Pause {
+            group_id,
+            position_ms,
+            when_ms,
+        }),
+        "seek" => Some(SyncCommand::Seek {
+            group_id,
+            position_ms: position_ms?,
+            when_ms,
+        }),
+        "stop" => Some(SyncCommand::Stop { group_id }),
+        _ => None,
+    }
+}
+
+fn parse_sync_play_group_update(data: &Value) -> Option<SyncGroupUpdate> {
+    let kind = data
+        .get("Type")
+        .or_else(|| data.get("type"))
+        .and_then(Value::as_str)?
+        .trim();
+    let group_id = data
+        .get("GroupId")
+        .or_else(|| data.get("groupId"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let inner = data.get("Data").or_else(|| data.get("data"));
+    match kind {
+        "GroupJoined" => {
+            let group = inner
+                .and_then(|v| sync_room::parse_sync_group_json(v, group_id.as_deref()))
+                .or_else(|| sync_room::parse_sync_group_json(data, group_id.as_deref()))?;
+            Some(SyncGroupUpdate::GroupJoined(group))
+        }
+        "UserJoined" => {
+            let user = inner
+                .and_then(|v| {
+                    v.as_str()
+                        .or_else(|| v.get("Username").and_then(Value::as_str))
+                        .or_else(|| v.get("Name").and_then(Value::as_str))
+                })
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?
+                .to_owned();
+            Some(SyncGroupUpdate::UserJoined { group_id, user })
+        }
+        "UserLeft" => {
+            let user = inner
+                .and_then(|v| {
+                    v.as_str()
+                        .or_else(|| v.get("Username").and_then(Value::as_str))
+                        .or_else(|| v.get("Name").and_then(Value::as_str))
+                })
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?
+                .to_owned();
+            Some(SyncGroupUpdate::UserLeft { group_id, user })
+        }
+        "GroupLeft" => Some(SyncGroupUpdate::GroupLeft { group_id }),
+        "StateUpdate" => {
+            let state = inner
+                .and_then(|v| {
+                    v.as_str()
+                        .or_else(|| v.get("State").and_then(Value::as_str))
+                        .or_else(|| v.get("state").and_then(Value::as_str))
+                })
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?
+                .to_owned();
+            Some(SyncGroupUpdate::StateUpdate { group_id, state })
+        }
+        "PlayQueue" => {
+            let playlist_item_id = inner.and_then(|v| {
+                let direct = v
+                    .get("PlaylistItemId")
+                    .or_else(|| v.get("playlistItemId"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                if direct.is_some() {
+                    return direct;
+                }
+                let list = v
+                    .get("Playlist")
+                    .or_else(|| v.get("playlist"))
+                    .and_then(Value::as_array)?;
+                let idx = v
+                    .get("PlayingItemIndex")
+                    .or_else(|| v.get("playingItemIndex"))
+                    .and_then(Value::as_u64)
+                    .and_then(|i| usize::try_from(i).ok())
+                    .unwrap_or(0);
+                list.get(idx)
+                    .or_else(|| list.first())
+                    .and_then(|item| {
+                        item.get("PlaylistItemId")
+                            .or_else(|| item.get("playlistItemId"))
+                            .and_then(Value::as_str)
+                    })
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            });
+            let position_ms = inner.and_then(|v| {
+                ticks_to_ms(
+                    v.get("StartPositionTicks")
+                        .or_else(|| v.get("startPositionTicks"))
+                        .or_else(|| v.get("PositionTicks"))
+                        .or_else(|| v.get("positionTicks")),
+                )
+            });
+            let inner_gid = inner
+                .and_then(|v| v.get("GroupId").or_else(|| v.get("groupId")))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            Some(SyncGroupUpdate::PlayQueue {
+                group_id: group_id.or(inner_gid),
+                playlist_item_id,
+                position_ms,
+            })
+        }
+        _ => None,
+    }
+}
+
 /// Parses a Jellyfin / Remux WebSocket JSON text frame into a [`ServerEvent`].
 pub fn parse_ws_message(text: &str) -> Option<ServerEvent> {
     let value: Value = serde_json::from_str(text).ok()?;
@@ -109,6 +273,14 @@ pub fn parse_ws_message(text: &str) -> Option<ServerEvent> {
             collect_uuids(data.get("ItemsRemoved"), &mut ids, &mut seen);
             Some(ServerEvent::LibraryChanged(ids))
         }
+        "SyncPlayCommand" => {
+            let data = value.get("Data")?;
+            parse_sync_play_command(data).map(ServerEvent::SyncPlayCommand)
+        }
+        "SyncPlayGroupUpdate" => {
+            let data = value.get("Data")?;
+            parse_sync_play_group_update(data).map(ServerEvent::SyncPlayGroupUpdate)
+        }
         _ => None,
     }
 }
@@ -124,13 +296,35 @@ pub fn keepalive_interval_secs(force_timeout_secs: u64) -> u64 {
     (force_timeout_secs / 2).max(MIN_KEEPALIVE_SECS)
 }
 
-fn dispatch_event(event: ServerEvent) {
+fn is_current_authenticated_session(ws_session: &SyncSession) -> bool {
+    if ws_session.session_gen != sync_room::current_session_gen() {
+        return false;
+    }
+    untracked(crate::hooks::session)
+        .is_some_and(|srv| ws_session.matches_account(&srv.address(), srv.user_id()))
+}
+
+fn dispatch_event(ws_session: &SyncSession, event: ServerEvent) {
     match event {
         ServerEvent::UserDataChanged(ids) => {
-            crate::user_data::changed(ids.into_iter().map(Some));
+            if is_current_authenticated_session(ws_session) {
+                crate::user_data::changed(ids.into_iter().map(Some));
+            }
         }
         ServerEvent::LibraryChanged(_ids) => {
-            crate::refresh::bump();
+            if is_current_authenticated_session(ws_session) {
+                crate::refresh::bump();
+            }
+        }
+        ServerEvent::SyncPlayCommand(command) => {
+            if is_current_authenticated_session(ws_session) {
+                sync_room::apply_command(ws_session, command);
+            }
+        }
+        ServerEvent::SyncPlayGroupUpdate(update) => {
+            if is_current_authenticated_session(ws_session) {
+                sync_room::apply_group_update(ws_session, update);
+            }
         }
         ServerEvent::KeepAlive | ServerEvent::ForceKeepAlive(_) => {}
     }
@@ -144,16 +338,17 @@ pub fn start() {
     let Some(ws_url) = build_ws_url(&stored.address, &stored.token, &device_id) else {
         return;
     };
+    let ws_session = SyncSession::for_current(&stored.address, stored.user_id);
 
     #[cfg(not(target_arch = "wasm32"))]
-    start_native(stored.address, ws_url);
+    start_native(stored.address, ws_url, ws_session);
 
     #[cfg(target_arch = "wasm32")]
-    start_web(ws_url);
+    start_web(ws_url, ws_session);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn start_native(http_base: String, ws_url: String) {
+fn start_native(http_base: String, ws_url: String, ws_session: SyncSession) {
     use std::net::{Shutdown, TcpStream};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex, mpsc};
@@ -207,7 +402,8 @@ fn start_native(http_base: String, ws_url: String) {
                 break;
             }
             while let Ok(event) = rx.try_recv() {
-                owner.run(|| dispatch_event(event));
+                let ws_session = ws_session.clone();
+                owner.run(|| dispatch_event(&ws_session, event));
             }
         }
     });
@@ -413,7 +609,7 @@ fn native_loop(
 }
 
 #[cfg(target_arch = "wasm32")]
-fn start_web(ws_url: String) {
+fn start_web(ws_url: String, ws_session: SyncSession) {
     use std::cell::{Cell, RefCell};
     use std::rc::Rc;
     use wasm_bindgen::JsCast;
@@ -478,6 +674,7 @@ fn start_web(ws_url: String) {
             let ka_msg = keepalive_secs.clone();
             let sent_msg = last_sent_ms.clone();
             let owner_msg = owner;
+            let session_msg = ws_session.clone();
             let on_message = Closure::<dyn FnMut(web_sys::MessageEvent)>::new(move |event: web_sys::MessageEvent| {
                 let Some(text) = event.data().as_string() else {
                     return;
@@ -497,7 +694,7 @@ fn start_web(ws_url: String) {
                         }
                         other => {
                             if owner_msg.is_live() {
-                                owner_msg.run(|| dispatch_event(other));
+                                owner_msg.run(|| dispatch_event(&session_msg, other));
                             }
                         }
                     }
@@ -606,6 +803,121 @@ mod tests {
         assert_eq!(parse_ws_message("not json"), None);
         assert_eq!(parse_ws_message(r#"{"MessageType":"Sessions"}"#), None);
         assert_eq!(parse_ws_message(r#"{"MessageType":"ForceKeepAlive"}"#), None);
+    }
+
+    #[test]
+    fn parse_ws_message_parses_sync_play_commands_and_group_updates() {
+        let expected_when = sync_room::parse_rfc3339_ms("2026-12-15T12:00:00.000Z");
+        assert_eq!(
+            parse_ws_message(
+                r#"{"MessageType":"SyncPlayCommand","Data":{"GroupId":"g-1","Command":"Unpause","PositionTicks":125000000,"When":"2026-12-15T12:00:00.000Z"}}"#
+            ),
+            Some(ServerEvent::SyncPlayCommand(SyncCommand::Play {
+                group_id: Some("g-1".into()),
+                position_ms: Some(12_500.0),
+                when_ms: expected_when,
+            }))
+        );
+        assert_eq!(
+            parse_ws_message(r#"{"MessageType":"SyncPlayCommand","Data":{"GroupId":"g-1","Command":"Play"}}"#),
+            Some(ServerEvent::SyncPlayCommand(SyncCommand::Play {
+                group_id: Some("g-1".into()),
+                position_ms: None,
+                when_ms: None,
+            }))
+        );
+        assert_eq!(
+            parse_ws_message(
+                r#"{"MessageType":"SyncPlayCommand","Data":{"GroupId":"g-1","Command":"Pause","PositionTicks":50000000}}"#
+            ),
+            Some(ServerEvent::SyncPlayCommand(SyncCommand::Pause {
+                group_id: Some("g-1".into()),
+                position_ms: Some(5_000.0),
+                when_ms: None,
+            }))
+        );
+        assert_eq!(
+            parse_ws_message(
+                r#"{"MessageType":"SyncPlayCommand","Data":{"GroupId":"g-1","Command":"Seek","PositionTicks":300000000}}"#
+            ),
+            Some(ServerEvent::SyncPlayCommand(SyncCommand::Seek {
+                group_id: Some("g-1".into()),
+                position_ms: 30_000.0,
+                when_ms: None,
+            }))
+        );
+        assert_eq!(
+            parse_ws_message(r#"{"MessageType":"SyncPlayCommand","Data":{"GroupId":"g-1","Command":"Seek"}}"#),
+            None
+        );
+        assert_eq!(
+            parse_ws_message(r#"{"MessageType":"SyncPlayCommand","Data":{"GroupId":"g-1","Command":"Stop"}}"#),
+            Some(ServerEvent::SyncPlayCommand(SyncCommand::Stop {
+                group_id: Some("g-1".into()),
+            }))
+        );
+
+        let joined = r#"{"MessageType":"SyncPlayGroupUpdate","Data":{"GroupId":"g-1","Type":"GroupJoined","Data":{"GroupId":"g-1","GroupName":"Movie Night","Participants":["Alice","Bob"],"State":"Playing"}}}"#;
+        assert_eq!(
+            parse_ws_message(joined),
+            Some(ServerEvent::SyncPlayGroupUpdate(SyncGroupUpdate::GroupJoined(
+                sync_room::SyncGroup {
+                    id: "g-1".into(),
+                    name: "Movie Night".into(),
+                    participants: vec!["Alice".into(), "Bob".into()],
+                    state: "Playing".into(),
+                    playlist_item_id: None,
+                }
+            )))
+        );
+        assert_eq!(
+            parse_ws_message(
+                r#"{"MessageType":"SyncPlayGroupUpdate","Data":{"GroupId":"g-1","Type":"UserJoined","Data":"Carol"}}"#
+            ),
+            Some(ServerEvent::SyncPlayGroupUpdate(SyncGroupUpdate::UserJoined {
+                group_id: Some("g-1".into()),
+                user: "Carol".into(),
+            }))
+        );
+        assert_eq!(
+            parse_ws_message(
+                r#"{"MessageType":"SyncPlayGroupUpdate","Data":{"GroupId":"g-1","Type":"UserLeft","Data":"Bob"}}"#
+            ),
+            Some(ServerEvent::SyncPlayGroupUpdate(SyncGroupUpdate::UserLeft {
+                group_id: Some("g-1".into()),
+                user: "Bob".into(),
+            }))
+        );
+        assert_eq!(
+            parse_ws_message(
+                r#"{"MessageType":"SyncPlayGroupUpdate","Data":{"GroupId":"g-1","Type":"GroupLeft"}}"#
+            ),
+            Some(ServerEvent::SyncPlayGroupUpdate(SyncGroupUpdate::GroupLeft {
+                group_id: Some("g-1".into()),
+            }))
+        );
+        assert_eq!(
+            parse_ws_message(
+                r#"{"MessageType":"SyncPlayGroupUpdate","Data":{"GroupId":"g-1","Type":"StateUpdate","Data":{"State":"Paused"}}}"#
+            ),
+            Some(ServerEvent::SyncPlayGroupUpdate(
+                SyncGroupUpdate::StateUpdate {
+                    group_id: Some("g-1".into()),
+                    state: "Paused".into(),
+                }
+            ))
+        );
+        let play_queue = r#"{"MessageType":"SyncPlayGroupUpdate","Data":{"GroupId":"g-1","Type":"PlayQueue","Data":{"PlayingItemIndex":1,"StartPositionTicks":450000000,"Playlist":[{"PlaylistItemId":"pl-0"},{"PlaylistItemId":"pl-1"}]}}}"#;
+        assert_eq!(
+            parse_ws_message(play_queue),
+            Some(ServerEvent::SyncPlayGroupUpdate(
+                SyncGroupUpdate::PlayQueue {
+                    group_id: Some("g-1".into()),
+                    playlist_item_id: Some("pl-1".into()),
+                    position_ms: Some(45_000.0),
+                }
+            ))
+        );
     }
 
     #[test]

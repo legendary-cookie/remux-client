@@ -8,7 +8,7 @@ use nsh_icon_phosphor::Phosphor;
 use uuid::Uuid;
 
 use crate::components::page_header;
-use crate::downloads::{self, State};
+use crate::downloads;
 use crate::media::{Media, MediaType};
 use crate::ui::{self, tokens::is_wide};
 
@@ -21,7 +21,24 @@ pub fn downloads() -> AnyElement {
                     .px(px(if is_wide() { 24.0 } else { 16.0 }))
                     .pb(crate::ui::tokens::bottom_room(140.0))
                     .gap_4()
-                    .child(page_header("Downloads", true))
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_end()
+                            .justify_between()
+                            .gap_3()
+                            .child(page_header("Downloads", true))
+                            .child(
+                                text(move || {
+                                    let bytes = downloads::total_downloaded_bytes(&downloads::all());
+                                    SharedString::from(format!("{} used", downloads::size(bytes)))
+                                })
+                                .pb_1()
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme().muted_foreground),
+                            ),
+                    )
                     .child(list()),
             ),
         ),
@@ -51,8 +68,8 @@ pub fn list() -> impl IntoElement {
                 .gap_3()
                 .child(ui::menu_note(move || {
                     let all = downloads::all();
-                    let bytes: u64 = all.iter().filter(|download| download.state == State::Done).map(|download| download.total.max(download.bytes)).sum();
-                    SharedString::from(format!("{} on this device · {}", all.len(), downloads::size(bytes)))
+                    let bytes = downloads::total_downloaded_bytes(&all);
+                    SharedString::from(format!("{} on this device · {} used", all.len(), downloads::size(bytes)))
                 }))
                 .child(ui::menu_group(rows))
                 .into_element()
@@ -83,7 +100,7 @@ fn row(id: Uuid) -> Option<AnyElement> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::downloads::Download;
+    use crate::downloads::{Download, State};
     use crate::player::engine::StreamKind;
     use crate::player::stream::ResolvedStream;
     use crate::sdks::PlayMethod;

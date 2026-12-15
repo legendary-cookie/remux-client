@@ -66,6 +66,15 @@ pub struct Settings {
     /// Seek jump step in seconds for seek keys and controls.
     #[serde(default = "default_seek_step")]
     pub seek_step_secs: u32,
+    /// Preferred quality preset for offline downloads (`Original` = direct file).
+    #[serde(default)]
+    pub download_quality: DownloadQuality,
+    /// Automatically remove completed local downloads once an item finishes or is marked watched.
+    #[serde(default)]
+    pub auto_delete_watched_downloads: bool,
+    /// Number of upcoming unwatched episodes to automatically download after finishing an episode (`0` = off).
+    #[serde(default)]
+    pub smart_download_next_episodes: u32,
 }
 
 impl Default for Settings {
@@ -92,6 +101,50 @@ impl Default for Settings {
             profile_picker_on_launch: false,
             screensaver_minutes: None,
             seek_step_secs: default_seek_step(),
+            download_quality: DownloadQuality::default(),
+            auto_delete_watched_downloads: false,
+            smart_download_next_episodes: 0,
+        }
+    }
+}
+
+/// Quality preset for offline downloads: original file or server-transcoded cap.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DownloadQuality {
+    #[default]
+    Original,
+    Hd1080,
+    Hd720,
+    Sd480,
+}
+
+impl DownloadQuality {
+    pub const ALL: [Self; 4] = [Self::Original, Self::Hd1080, Self::Hd720, Self::Sd480];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Original => "Original",
+            Self::Hd1080 => "1080p HD (12 Mbps)",
+            Self::Hd720 => "720p HD (6 Mbps)",
+            Self::Sd480 => "480p SD (3 Mbps)",
+        }
+    }
+
+    pub fn max_bitrate_bps(self) -> Option<i32> {
+        match self {
+            Self::Original => None,
+            Self::Hd1080 => Some(12_000_000),
+            Self::Hd720 => Some(6_000_000),
+            Self::Sd480 => Some(3_000_000),
+        }
+    }
+
+    pub fn max_height(self) -> Option<i32> {
+        match self {
+            Self::Original => None,
+            Self::Hd1080 => Some(1080),
+            Self::Hd720 => Some(720),
+            Self::Sd480 => Some(480),
         }
     }
 }
@@ -307,6 +360,9 @@ mod tests {
         assert!(!settings.profile_picker_on_launch);
         assert_eq!(settings.screensaver_minutes, None);
         assert_eq!(settings.seek_step_secs, 10);
+        assert_eq!(settings.download_quality, DownloadQuality::Original);
+        assert!(!settings.auto_delete_watched_downloads);
+        assert_eq!(settings.smart_download_next_episodes, 0);
 
         // Explicit false overrides default_true, and full round-trip preserves values.
         let mut custom = Settings::default();
@@ -321,8 +377,28 @@ mod tests {
         custom.profile_picker_on_launch = true;
         custom.screensaver_minutes = Some(15);
         custom.seek_step_secs = 30;
+        custom.download_quality = DownloadQuality::Hd720;
+        custom.auto_delete_watched_downloads = true;
+        custom.smart_download_next_episodes = 3;
         let json = serde_json::to_string(&custom).unwrap();
         let round_tripped: Settings = serde_json::from_str(&json).unwrap();
         assert_eq!(round_tripped, custom);
+    }
+
+    #[test]
+    fn download_quality_presets_expose_expected_limits() {
+        assert_eq!(DownloadQuality::default(), DownloadQuality::Original);
+        assert_eq!(DownloadQuality::Original.label(), "Original");
+        assert_eq!(DownloadQuality::Original.max_bitrate_bps(), None);
+        assert_eq!(DownloadQuality::Original.max_height(), None);
+
+        assert_eq!(DownloadQuality::Hd1080.max_bitrate_bps(), Some(12_000_000));
+        assert_eq!(DownloadQuality::Hd1080.max_height(), Some(1080));
+
+        assert_eq!(DownloadQuality::Hd720.max_bitrate_bps(), Some(6_000_000));
+        assert_eq!(DownloadQuality::Hd720.max_height(), Some(720));
+
+        assert_eq!(DownloadQuality::Sd480.max_bitrate_bps(), Some(3_000_000));
+        assert_eq!(DownloadQuality::Sd480.max_height(), Some(480));
     }
 }

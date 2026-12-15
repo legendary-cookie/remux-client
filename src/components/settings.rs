@@ -8,7 +8,7 @@ use nsh_icon_phosphor::Phosphor;
 use crate::hooks::{self, server};
 use crate::media::Library;
 use crate::session;
-use crate::settings::{SubtitleColor, SubtitleEdge, SubtitleHeight, SubtitleSize, SubtitleStyle};
+use crate::settings::{DownloadQuality, SubtitleColor, SubtitleEdge, SubtitleHeight, SubtitleSize, SubtitleStyle};
 use crate::ui::{self, FieldKind, Size, Variant};
 
 /// The pages of the sheet.
@@ -24,6 +24,8 @@ enum Page {
     AutoSkip,
     MaxBitrate,
     SeekStep,
+    DownloadQuality,
+    SmartDownloads,
     CustomHeaders,
     Languages,
     SubtitleMode,
@@ -51,6 +53,8 @@ impl Page {
             Page::AutoSkip => "Auto-skip segments",
             Page::MaxBitrate => "Max bitrate",
             Page::SeekStep => "Seek step",
+            Page::DownloadQuality => "Download quality",
+            Page::SmartDownloads => "Smart downloads",
             Page::CustomHeaders => "Custom HTTP headers",
             Page::Languages => "Audio & subtitles",
             Page::SubtitleMode => "Subtitles",
@@ -134,6 +138,8 @@ fn page_of(page: Page) -> AnyElement {
             Page::AutoSkip => auto_skip_page().into_element(),
             Page::MaxBitrate => max_bitrate_page().into_element(),
             Page::SeekStep => seek_step_page().into_element(),
+            Page::DownloadQuality => download_quality_page().into_element(),
+            Page::SmartDownloads => smart_downloads_page().into_element(),
             Page::CustomHeaders => custom_headers_page().into_element(),
             Page::Languages => languages_page().into_element(),
             Page::SubtitleMode => subtitle_mode_page().into_element(),
@@ -441,6 +447,14 @@ fn screensaver_label(minutes: Option<u32>) -> String {
     }
 }
 
+fn smart_downloads_label(count: u32) -> String {
+    match count {
+        0 => "Off".to_owned(),
+        1 => "Next 1 episode".to_owned(),
+        n => format!("Next {n} episodes"),
+    }
+}
+
 fn playback_page() -> impl IntoElement {
     let hdr = crate::capabilities::display_hdr();
     view()
@@ -503,16 +517,44 @@ fn playback_page() -> impl IntoElement {
                     "Audio passthrough sends Dolby audio to your receiver or TV as it is (turn it off to control volume here). Match display frame rate switches your TV's refresh rate to match the video on Android 11+.",
                 ))
         }))
-        // Downloads: over Wi-Fi only, unless asked.
+        // Downloads: quality preset, smart downloads, and mobile-data toggle (Android).
         .child(crate::downloads::available().then(|| {
             view()
                 .gap_3()
-                .child(ui::menu_group(vec![ui::switch_row(
-                    "Download over mobile data",
-                    || crate::settings::settings().downloads_on_mobile_data,
-                    |on| crate::settings::update(|settings| settings.downloads_on_mobile_data = on),
-                )]))
-                .child(ui::menu_note("Off, downloads wait for Wi-Fi. A change counts for the downloads you start after it."))
+                .child(ui::menu_heading("Downloads"))
+                .child(dynamic(|| {
+                    let settings = crate::settings::settings();
+                    let mut rows = vec![
+                        ui::menu_row(
+                            None,
+                            format!("Download quality: {}", settings.download_quality.label()),
+                            true,
+                            || go(Page::DownloadQuality),
+                        ),
+                        ui::menu_row(
+                            None,
+                            format!("Smart downloads: {}", smart_downloads_label(settings.smart_download_next_episodes)),
+                            true,
+                            || go(Page::SmartDownloads),
+                        ),
+                        ui::switch_row(
+                            "Auto-delete watched downloads",
+                            || crate::settings::settings().auto_delete_watched_downloads,
+                            |on| crate::settings::update(|settings| settings.auto_delete_watched_downloads = on),
+                        ),
+                    ];
+                    if cfg!(target_os = "android") {
+                        rows.push(ui::switch_row(
+                            "Download over mobile data",
+                            || crate::settings::settings().downloads_on_mobile_data,
+                            |on| crate::settings::update(|settings| settings.downloads_on_mobile_data = on),
+                        ));
+                    }
+                    ui::menu_group(rows).into_element()
+                }))
+                .child(ui::menu_note(
+                    "Choose original quality or a smaller transcoded cap for new downloads, auto-remove finished files, and pre-download upcoming episodes.",
+                ))
         }))
         .child(when(
             crate::account::is_remux,
@@ -622,6 +664,47 @@ fn seek_step_page() -> impl IntoElement {
             .into_element()
         }))
         .child(ui::menu_note("How far left/right keys, rewind/fast-forward, and double-tap seek jump backward or forward."))
+}
+
+fn download_quality_page() -> impl IntoElement {
+    view()
+        .gap_3()
+        .child(dynamic(|| {
+            let current = crate::settings::settings().download_quality;
+            ui::menu_group(
+                DownloadQuality::ALL
+                    .into_iter()
+                    .map(|choice| {
+                        ui::menu_choice_checked(choice.label(), None, choice == current, move || {
+                            crate::settings::update(|settings| settings.download_quality = choice);
+                        })
+                    })
+                    .collect(),
+            )
+            .into_element()
+        }))
+        .child(ui::menu_note("Original downloads the untouched file. Lower presets ask the server to transcode into a smaller MP4. Applies to new downloads."))
+}
+
+fn smart_downloads_page() -> impl IntoElement {
+    const OPTIONS: [u32; 4] = [0, 1, 3, 5];
+    view()
+        .gap_3()
+        .child(dynamic(|| {
+            let current = crate::settings::settings().smart_download_next_episodes;
+            ui::menu_group(
+                OPTIONS
+                    .into_iter()
+                    .map(|count| {
+                        ui::menu_choice_checked(smart_downloads_label(count), None, count == current, move || {
+                            crate::settings::update(|settings| settings.smart_download_next_episodes = count);
+                        })
+                    })
+                    .collect(),
+            )
+            .into_element()
+        }))
+        .child(ui::menu_note("Automatically queues upcoming unwatched episodes of the current show whenever you finish an episode."))
 }
 
 fn custom_headers_page() -> impl IntoElement {

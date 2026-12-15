@@ -24,3 +24,4 @@ pub mod shaka;
 pub mod web;
 pub mod stream;
 pub mod subtitle_style;
+pub mod sync_room;

@@ -28,6 +28,7 @@ pub fn server() -> Arc<JellyfinServer> {
 
 /// Starts a session with `server`, and keeps it as the account used last.
 pub fn set_session(server: JellyfinServer) {
+    crate::player::sync_room::reset_for_session_change();
     session::save(&server.to_stored());
     session::remember(&server.to_stored());
     global::<Session>().set(Session(Some(Arc::new(server))));
@@ -75,6 +76,7 @@ pub async fn go_online() -> Result<bool> {
 
 /// Signs out of the session: the login screen shows; the account stays to sign in again.
 pub fn sign_out() {
+    crate::player::sync_room::reset_for_session_change();
     if let Some(server) = untracked(session) {
         session::clear(&server.to_stored());
     }

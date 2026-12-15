@@ -69,9 +69,12 @@ pub fn shell() -> impl IntoElement {
     crate::address::start_deep_links();
     // Live server-push WebSocket sync (watched/favorite updates and library changes).
     crate::server::ws::start();
-    // Clear ambient screensaver backdrops when the shell unmounts / profile switches so another
-    // profile's titles and artwork never linger across sessions.
-    cleanup(crate::components::clear_backdrops);
+    // Clear ambient screensaver backdrops and Watch Together room state when the shell unmounts /
+    // profile switches so another profile's state never lingers across sessions.
+    cleanup(|| {
+        crate::components::clear_backdrops();
+        crate::player::sync_room::reset_for_session_change();
+    });
     // Where downloads were left while offline, told to the server now that it is there.
     if crate::downloads::available() {
         spawn(crate::downloads::sync(crate::hooks::server()));

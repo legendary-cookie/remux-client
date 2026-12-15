@@ -45,6 +45,10 @@ nsh-platform-macos = { version = "0.9.0", default-features = false, features = [
 libloading = "0.8"
 nsh-platform-windows = { version = "0.9.0", default-features = false, features = ["shader", "editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "term", "websocket", "updater", "svg", "webp", "net"] }
 
+[target.'cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))'.dependencies]
+# Constant-memory streaming HTTP downloads for desktop targets (`downloads/desktop.rs`).
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+
 [target.'cfg(target_os = "android")'.dependencies]
 # Native components of the app on Android: ExoPlayer (src/player/exo.rs). Its library is `nsh`.
 nsh-platform-android = { version = "0.9.0", default-features = false }
