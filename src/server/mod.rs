@@ -17,7 +17,8 @@ pub use jellyfin::{
     active_lyric_index, provider_tag,
 };
 pub use jellyfin::{
-    format_watch_duration, is_unsupported, DailyActivity, GenreStat, RecommendationsResponse, RecommendedItem, ShowStat,
+    format_watch_duration, is_unsupported, DailyActivity, GenreStat, RecommendationShelf, RecommendationsResponse,
+    RecommendedItem, ShowStat,
     ViewingStats, WatchHistoryItem, WatchHistoryResponse,
 };
 

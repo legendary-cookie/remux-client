@@ -174,6 +174,28 @@ pub struct RecommendedItem {
     pub genres: Vec<String>,
     pub match_reason: String,
     pub score: f64,
+    /// Whether the server has the title ready to play now.
+    #[serde(default)]
+    pub ready_to_play: bool,
+}
+
+/// One row of personalised recommendations, such as "Top Picks for You" or "Hidden Gems".
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct RecommendationShelf {
+    pub key: String,
+    pub title: String,
+    pub subtitle: String,
+    #[serde(default)]
+    pub items: Vec<RecommendedItem>,
+}
+
+/// The shelves (`GET /remux/users/{id}/recommendations/shelves`).
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct RecommendationShelvesResponse {
+    #[serde(default)]
+    pub shelves: Vec<RecommendationShelf>,
 }
 
 /// The recommendations (`GET /remux/users/{id}/recommendations`), with what they come from.
@@ -262,6 +284,8 @@ impl Endpoint for GetViewingStats {
 struct GetRecommendations {
     user_id: Uuid,
     limit: u32,
+    /// A mood to narrow them to (`cozy`, `mind-bending`...).
+    mood: Option<String>,
 }
 
 impl Endpoint for GetRecommendations {
@@ -273,10 +297,26 @@ impl Endpoint for GetRecommendations {
 
     fn query_params(&self) -> impl serde::Serialize + '_ {
         #[derive(serde::Serialize)]
-        struct Query {
+        struct Query<'a> {
             limit: u32,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            mood: Option<&'a str>,
         }
-        Query { limit: self.limit }
+        Query { limit: self.limit, mood: self.mood.as_deref() }
+    }
+}
+
+/// `GET /remux/users/{id}/recommendations/shelves`.
+#[derive(Clone)]
+struct GetRecommendationShelves {
+    user_id: Uuid,
+}
+
+impl Endpoint for GetRecommendationShelves {
+    type Output = RecommendationShelvesResponse;
+
+    fn path(&self) -> String {
+        format!("/remux/users/{}/recommendations/shelves", self.user_id)
     }
 }
 
@@ -346,6 +386,32 @@ mod history_tests {
         assert_eq!(recommendations.reason, "Because you watch Drama");
         assert_eq!(recommendations.items[0].rating, Some(7.8));
         assert_eq!(recommendations.items[0].genres, vec!["Drama".to_string()]);
+        // A server that does not say it leaves it false.
+        assert!(!recommendations.items[0].ready_to_play);
+    }
+
+    #[test]
+    fn ready_to_play_reads_when_given() {
+        let json = r#"{"Id":"44444444-4444-4444-4444-444444444444","Title":"Next","Kind":"Movie",
+            "MatchReason":"Drama","Score":0.5,"ReadyToPlay":true}"#;
+        let item: RecommendedItem = serde_json::from_str(json).unwrap();
+        assert!(item.ready_to_play);
+    }
+
+    #[test]
+    fn shelves_read_and_lists_may_be_missing() {
+        let json = r#"{"Shelves":[
+            {"Key":"top-picks","Title":"Top Picks for You","Subtitle":"By what you watch","Items":[
+              {"Id":"44444444-4444-4444-4444-444444444444","Title":"Next","Kind":"Movie",
+               "MatchReason":"Drama","Score":0.9,"ReadyToPlay":true}]},
+            {"Key":"hidden-gems","Title":"Hidden Gems","Subtitle":"Little seen"}]}"#;
+        let shelves: RecommendationShelvesResponse = serde_json::from_str(json).unwrap();
+        assert_eq!(shelves.shelves.len(), 2);
+        assert_eq!(shelves.shelves[0].title, "Top Picks for You");
+        assert!(shelves.shelves[0].items[0].ready_to_play);
+        assert!(shelves.shelves[1].items.is_empty());
+        let bare: RecommendationShelvesResponse = serde_json::from_str("{}").unwrap();
+        assert!(bare.shelves.is_empty());
     }
 }
 
@@ -1093,7 +1159,27 @@ impl JellyfinServer {
 
     /// Titles to watch next, by what this user watched (`GET /remux/users/{id}/recommendations`).
     pub async fn get_recommendations(&self, limit: u32) -> Result<RecommendationsResponse> {
-        Ok(self.client.execute(GetRecommendations { user_id: self.user_id, limit }).await?)
+        self.get_recommendations_for_mood(limit, None).await
+    }
+
+    /// The same, narrowed to a mood such as `cozy` (`?mood=`).
+    pub async fn get_recommendations_for_mood(&self, limit: u32, mood: Option<&str>) -> Result<RecommendationsResponse> {
+        let mood = mood.map(str::to_owned);
+        Ok(self.client.execute(GetRecommendations { user_id: self.user_id, limit, mood }).await?)
+    }
+
+    /// Several rows of recommendations (`GET /remux/users/{id}/recommendations/shelves`). A server
+    /// without them answers an error (`is_unsupported`).
+    pub async fn get_recommendation_shelves(&self) -> Result<RecommendationShelvesResponse> {
+        Ok(self.client.execute(GetRecommendationShelves { user_id: self.user_id }).await?)
+    }
+
+    /// Hides a title from the recommendations by its id alone, or shows it again
+    /// (`/remux/users/{id}/ignored/{item_id}`); `set_ignored` needs a whole `Media`.
+    pub async fn set_ignored_id(&self, id: Uuid, ignored: bool) -> Result<()> {
+        self.client.execute(sdks::ToggleIgnored { user_id: self.user_id, item_id: id, ignored }).await?;
+        crate::user_data::changed([Some(id), None, None]);
+        Ok(())
     }
 
     /// An item with everything its detail page shows, which lists leave out: the cast and crew

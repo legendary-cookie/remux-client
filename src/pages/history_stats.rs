@@ -14,8 +14,8 @@ use crate::hooks::server;
 use crate::media::MediaType;
 use crate::nav::{self, Route};
 use crate::server::{
-    format_watch_duration, is_unsupported, DailyActivity, GenreStat, RecommendationsResponse, ShowStat, ViewingStats,
-    WatchHistoryItem, WatchHistoryResponse,
+    format_watch_duration, is_unsupported, DailyActivity, GenreStat, RecommendationShelf, RecommendationsResponse,
+    RecommendedItem, ShowStat, ViewingStats, WatchHistoryItem, WatchHistoryResponse,
 };
 use crate::ui::{
     self,
@@ -36,6 +36,71 @@ const ACTIVITY_DAYS: usize = 14;
 const TOP_LIST: usize = 6;
 /// The timeframes: what each is called, and the days it covers (0 for all time).
 const TIMEFRAMES: [(&str, u32); 3] = [("All time", 0), ("30 days", 30), ("7 days", 7)];
+/// The moods the recommendations can be narrowed to: what each is called, and what the server is
+/// asked for (`None` for no narrowing).
+const MOODS: [(&str, Option<&str>); 9] = [
+    ("All", None),
+    ("Mind-Bending", Some("mind-bending")),
+    ("Cozy", Some("cozy")),
+    ("Edge of Seat", Some("edge-of-seat")),
+    ("Dark & Gritty", Some("dark-gritty")),
+    ("Feel-Good", Some("feel-good")),
+    ("Epic Worlds", Some("epic-worlds")),
+    ("Laugh Out Loud", Some("laugh-out-loud")),
+    ("Tearjerker", Some("tearjerker")),
+];
+/// How wide a card of a shelf is.
+const SHELF_CARD_WIDTH: f32 = 188.0;
+
+/// What the recommendations come as: rows, or the one list of a server without rows (or of a mood).
+#[derive(Debug, Clone, PartialEq)]
+enum Recommended {
+    Shelves(Vec<RecommendationShelf>),
+    List(RecommendationsResponse),
+}
+
+/// Loads the recommendations. Without a mood the server's rows are asked for first, and a server
+/// that has none (or has empty ones) is asked for the one list instead.
+async fn load_recommendations(mood: Option<&'static str>) -> Result<Recommended, String> {
+    let server = server();
+    if mood.is_none() {
+        match server.get_recommendation_shelves().await {
+            Ok(found) if found.shelves.iter().any(|shelf| !shelf.items.is_empty()) => {
+                return Ok(Recommended::Shelves(found.shelves));
+            }
+            Ok(_) => {}
+            Err(error) => log::debug!("recommendation shelves unavailable: {error}"),
+        }
+    }
+    server
+        .get_recommendations_for_mood(RECOMMENDATION_LIMIT, mood)
+        .await
+        .map(Recommended::List)
+        .map_err(failure)
+}
+
+/// Hides a title from the recommendations: at once here, and on the server; it comes back when
+/// the server refuses. The recommendations are then asked for again, scored without it.
+fn dismiss(id: Uuid, page_owner: Owner, dismissed: Signal<Vec<Uuid>>, rec_gen: Signal<u32>) {
+    let mut now = dismissed.get_untracked();
+    now.push(id);
+    dismissed.set(now);
+    // Spawn on the outer page owner so the `dynamic(...)` re-render caused by `dismissed.set`
+    // does not dispose and cancel the in-flight server request.
+    if page_owner.is_live() {
+        page_owner.run(|| {
+            spawn(async move {
+                match server().set_ignored_id(id, true).await {
+                    Ok(()) => rec_gen.set(rec_gen.get_untracked() + 1),
+                    Err(error) => {
+                        log::error!("could not hide the title: {error}");
+                        dismissed.set(dismissed.get_untracked().into_iter().filter(|hidden| *hidden != id).collect());
+                    }
+                }
+            });
+        });
+    }
+}
 
 /// What a failed fetch is kept as: the server having no such page, or its own words.
 fn failure(error: anyhow::Error) -> String {
@@ -80,9 +145,15 @@ pub fn history_and_stats() -> AnyElement {
         || Some(crate::refresh::pulls()),
         |_, _| async { server().get_watch_history(HISTORY_LIMIT, 0).await.map_err(failure) },
     );
+    // The mood the recommendations are narrowed to, the titles hidden since the page opened, and a
+    // count that asks the server for the recommendations again when a title is hidden.
+    let page_owner = Owner::current();
+    let mood = signal(None::<&'static str>);
+    let dismissed = signal(Vec::<Uuid>::new());
+    let rec_gen = signal(0u32);
     let recommendations = resource(
-        || Some(crate::refresh::pulls()),
-        |_, _| async { server().get_recommendations(RECOMMENDATION_LIMIT).await.map_err(failure) },
+        move || Some((mood.get(), rec_gen.get(), crate::refresh::pulls())),
+        |(mood, _, _), _| async move { load_recommendations(mood).await },
     );
 
     crate::stack::page(
@@ -95,7 +166,7 @@ pub fn history_and_stats() -> AnyElement {
                     .child(page_header("Watch history & stats", true))
                     .child(timeframes(days))
                     .child(dynamic(move || stats_section(stats, days.get())))
-                    .child(dynamic(move || recommendations_section(recommendations)))
+                    .child(dynamic(move || recommendations_section(recommendations, page_owner, mood, dismissed, rec_gen)))
                     .child(dynamic(move || history_section(history))),
             ),
         ),
@@ -289,17 +360,10 @@ fn activity(days: &[DailyActivity]) -> Option<View> {
             .gap_3()
             .child(heading("Activity", Some(format!("Minutes watched, last {} days", days.len()))))
             .child(
-                view()
-                    .flex_row()
-                    .items_end()
-                    .gap_1()
-                    .h(px(TALL + 28.0))
-                    .p_4()
-                    .rounded_lg()
-                    .bg(theme().card)
-                    .border_1()
-                    .border_color(theme().border)
-                    .children(columns),
+                view().p_4().rounded_lg().bg(theme().card).border_1().border_color(theme().border).child(
+                    // The tallest bar and its day number fit under the headroom of `pt_2`.
+                    view().flex_row().items_end().gap_1().pt_2().h(px(TALL + 28.0 + 8.0)).children(columns),
+                ),
             ),
     )
 }
@@ -326,57 +390,184 @@ fn shows(shows: &[ShowStat]) -> View {
 // ---- Recommendations ----------------------------------------------------------------------
 
 /// A recommended title as a card: opens its page when the app has one for its kind.
-fn recommendation(width: f32, item: &crate::server::RecommendedItem) -> AnyElement {
+fn recommendation(width: f32, item: &RecommendedItem, on_dismiss: impl Fn() + 'static) -> AnyElement {
     let facts = [item.year.map(|year| year.to_string()), item.rating.map(|rating| format!("★ {rating:.1}"))]
         .into_iter()
         .flatten()
         .collect::<Vec<_>>()
         .join(" · ");
     let route = route_for(&item.kind, item.id);
-    let body = view()
-        .w(px(width))
+    let text_block = view()
+        .w_full()
         .p_4()
+        .pb(px(8.0))
         .gap_1()
-        .rounded_lg()
-        .bg(theme().card)
-        .border_1()
-        .border_color(theme().border)
         .child(text(item.title.clone()).number_of_lines(2).font_weight(FontWeight::SEMIBOLD).text_color(theme().foreground))
         .child((!facts.is_empty()).then(|| text(facts).text_sm().text_color(theme().muted_foreground)))
         .child(text(item.match_reason.clone()).text_sm().number_of_lines(2).text_color(theme().muted_foreground));
-    match route {
+    let opener = match route {
         Some(route) => button()
             .accessibility_label(item.title.clone())
+            .w_full()
             .rounded_lg()
             .transition_transform()
             .duration(motion::FAST)
             .active(|s| s.scale(motion::PRESS_SCALE))
             .focus_visible(|s| s.outline(px(3.0)).outline_offset(px(3.0)).outline_color(theme().ring))
             .on_press(move || nav::push(route.clone()))
-            .child(body)
+            .child(text_block)
             .into_element(),
-        None => body.into_element(),
-    }
+        None => text_block.into_element(),
+    };
+    // Under the title, outside the button that opens it: whether it is ready to play, and the way
+    // to say it is not for this user.
+    let ready = item.ready_to_play.then(|| {
+        view()
+            .px_2()
+            .py_1()
+            .rounded_full()
+            .border_1()
+            .border_color(theme().border)
+            .child(text("Ready").text_sm().font_weight(FontWeight::MEDIUM).text_color(theme().muted_foreground))
+    });
+    let not_for_me = button()
+        .w(px(36.0))
+        .h(px(36.0))
+        .items_center()
+        .justify_center()
+        .rounded_full()
+        .transition_transform()
+        .duration(motion::FAST)
+        .active(|s| s.scale(motion::PRESS_SCALE))
+        .focus_visible(|s| s.outline(px(3.0)).outline_offset(px(3.0)).outline_color(theme().ring))
+        .accessibility_label(format!("Not for me: {}", item.title))
+        .on_press(on_dismiss)
+        .child(nsh_icon::icon(Phosphor::ThumbsDown).size(px(16.0)).text_color(theme().muted_foreground));
+    view()
+        .w(px(width))
+        .rounded_lg()
+        .bg(theme().card)
+        .border_1()
+        .border_color(theme().border)
+        .child(opener)
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .px_4()
+                .pb(px(8.0))
+                .child(view().flex_1().flex_row().child(ready))
+                .child(not_for_me),
+        )
+        .into_element()
 }
 
-/// What to watch next, and what it comes from. A server with none to give says nothing.
-fn recommendations_section(recommendations: Resource<RecommendationsResponse, String>) -> AnyElement {
-    if let Some(error) = recommendations.error() {
-        // The server not having them is said once, by the stats; a failure of its own is said here.
-        return if error == UNSUPPORTED { view().into_element() } else { failed("recommendations", error) };
-    }
-    let Some(found) = recommendations.get() else {
+/// The moods to narrow the recommendations to: All, and one chip a mood.
+fn moods(mood: Signal<Option<&'static str>>) -> impl IntoElement {
+    dynamic(move || {
+        let current = mood.get();
+        view()
+            .flex_row()
+            .flex_wrap()
+            .gap_2()
+            .children(MOODS.into_iter().map(move |(label, value)| chip(label, current == value, move || mood.set(value))))
+            .into_element()
+    })
+}
+
+/// The heading of one shelf: what it is, and what it comes from.
+fn shelf_heading(shelf: &RecommendationShelf) -> View {
+    view()
+        .gap_1()
+        .child(text(shelf.title.clone()).font_weight(FontWeight::SEMIBOLD).text_color(theme().foreground))
+        .child((!shelf.subtitle.is_empty()).then(|| text(shelf.subtitle.clone()).text_sm().text_color(theme().muted_foreground)))
+}
+
+/// What to watch next, and what it comes from: rows when the server has them, one list otherwise
+/// or in a mood. A server that has no recommendations at all says nothing.
+fn recommendations_section(
+    recommendations: Resource<Recommended, String>,
+    page_owner: Owner,
+    mood: Signal<Option<&'static str>>,
+    dismissed: Signal<Vec<Uuid>>,
+    rec_gen: Signal<u32>,
+) -> AnyElement {
+    let error = recommendations.error();
+    // The server not having them is said once, by the stats; a failure of its own is said here.
+    if error.as_deref() == Some(UNSUPPORTED) {
         return view().into_element();
-    };
-    if found.items.is_empty() {
-        return view().into_element();
     }
+    let hidden = dismissed.get();
+    let on_dismiss = move |id: Uuid| move || dismiss(id, page_owner, dismissed, rec_gen);
     let columns = if is_wide() { 3.0 } else { 2.0 };
     let width = (screen().width.0 - 2.0 * inset() - (columns - 1.0) * 12.0) / columns;
+    let mood_now = mood.get();
+
+    let found = recommendations.get();
+    let note = match &found {
+        Some(Recommended::List(list)) => Some(list.reason.clone()),
+        _ => None,
+    };
+    let body = if let Some(error) = error {
+        failed("recommendations", error)
+    } else {
+        match found {
+            None => loading(),
+            Some(Recommended::List(list)) => {
+                let items: Vec<&RecommendedItem> = list.items.iter().filter(|item| !hidden.contains(&item.id)).collect();
+                if items.is_empty() {
+                    ui::empty(if mood_now.is_some() {
+                        "Nothing matches this mood yet."
+                    } else {
+                        "No recommendations yet. Watch something and they will show up here."
+                    })
+                    .into_element()
+                } else {
+                    view()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap_3()
+                        .children(items.into_iter().map(|item| recommendation(width, item, on_dismiss(item.id))))
+                        .into_element()
+                }
+            }
+            Some(Recommended::Shelves(shelves)) => {
+                let rows: Vec<AnyElement> = shelves
+                    .iter()
+                    .filter_map(|shelf| {
+                        let items: Vec<&RecommendedItem> =
+                            shelf.items.iter().filter(|item| !hidden.contains(&item.id)).collect();
+                        (!items.is_empty()).then(|| {
+                            view()
+                                .gap_3()
+                                .child(shelf_heading(shelf))
+                                .child(
+                                    scroll().horizontal().scrollbar(false).child(
+                                        view().flex_row().gap_3().children(
+                                            items
+                                                .into_iter()
+                                                .map(|item| recommendation(SHELF_CARD_WIDTH, item, on_dismiss(item.id))),
+                                        ),
+                                    ),
+                                )
+                                .into_element()
+                        })
+                    })
+                    .collect();
+                if rows.is_empty() {
+                    ui::empty("No recommendations left. Watch something and they will show up here.").into_element()
+                } else {
+                    view().gap_6().children(rows).into_element()
+                }
+            }
+        }
+    };
     view()
         .gap_3()
-        .child(heading("Recommended for you", Some(found.reason.clone())))
-        .child(view().flex_row().flex_wrap().gap_3().children(found.items.iter().map(|item| recommendation(width, item))))
+        .child(heading("Recommended for you", note))
+        .child(moods(mood))
+        .child(body)
         .into_element()
 }
 
