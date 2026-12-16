@@ -1,24 +1,32 @@
 <div align="center">
-   <img width="200" height="200" src="logo.png" alt="Logo">
+   <img width="200" height="200" src="logo.png" alt="Remux Plus Logo">
 </div>
 
 <div align="center">
-  <h1><b>Remux</b></h1>
-  <p><i>A multi-platform client for Remux and Jellyfin servers, written in Rust</i></p>
-<a href="https://discord.gg/rEbhk4RBhs">
-    <img src="https://img.shields.io/badge/Talk%20on-Discord-brightgreen">
-</a>
+  <h1><b>Remux Plus Client</b></h1>
+  <p><i>An enhanced multi-platform client for Remux Plus and Jellyfin servers, written in Rust</i></p>
 </div>
 
 ---
 
-Remux is a client for [Remux](https://github.com/lostb1t/remux) and Jellyfin servers that feels like
-a streaming service: a big hero on the home screen, rows of posters, a detail page for every title,
-and a player that handles whatever the server throws at it. One codebase (Rust and
-[Native Shell](https://nsh.dev), drawn with each platform's own views) for Android phones,
-Android TV and the web; iOS and the desktop are on the way.
+**Remux Plus Client** is a personal fork of [lostb1t/remux-client](https://github.com/lostb1t/remux-client) built for [Remux Plus](https://github.com/legendary-cookie/remux-plus) and Jellyfin servers. One Rust + [Native Shell](https://nsh.dev) codebase targeting Web (WASM), Windows, macOS, Linux/Steam Deck, and Android Phone/TV.
 
-It is a test build of an app that is being made: expect rough edges.
+## What's New in Remux Plus Client
+
+- **Live Themes, Fonts & Moonfin-Style Customization**
+  7 cinema-grade themes (`Cinema Emerald`, `Obsidian OLED`, `Warm Studio`, `Arctic Slate`, `Nord Frost`, `Daylight`, `Classic Monochrome`), 7 accent overrides, 5 UI font families, 4 font sizes (`90%`–`125%`), 4 corner styles, 3 card densities, and customizable Home/Discover sections — all applied live without restarting.
+- **Watch History, Viewing Stats & Personalized Recommendations**
+  Full History & Stats hub (total watch time, movies/episodes watched, viewing streaks, top genres, 14-day activity chart, most-watched shows, chronological watch history, and genre-affinity recommendations) plus Home screen *"Recommended for you"* and *"Recently watched"* rows.
+- **Structured Stream Picker, Auto-Play & Automatic Failover**
+  Structured stream badges (`4K`/`1080p`/`720p`, `DV`/`HDR10+`, codec, audio layout, bitrate, size, `Direct`/`Transcode`, `Cached`/`Debrid`/`Local`), dynamic filter chips, Auto-play best version, Binge Stream Continuity across episodes, and Nuvio-style automatic stream failover.
+- **Enhanced Video Player Across Platforms**
+  Native Windows `libmpv` Direct2D renderer (with allow-listed `mpv.conf` & raw `.ass` subtitles), in-place Direct Play audio/subtitle switching, per-series track memory, buffered seek bar, Stats for Nerds HUD (`i`), Aspect Modes (`Fit`/`Fill`/`Zoom`, `z`), Chapters + Trickplay scrub preview (`[`/`]`), one-shot Auto-Skip segments, configurable seek step, 3-zone double-tap seek, quick `2×` boost, Keyboard Shortcuts (`?`), in-player Remote Subtitle Search & Download, and external player handoff.
+- **Native Watch Together (SyncPlay)**
+  Create, join, and leave synced rooms with live WebSocket playback sync, drift projection (`±750 ms` deadband, `±5%` speed nudge, `>2.5 s` hard seek), and graceful fallback on servers without SyncPlay.
+- **Desktop Downloads 2.0 & Cross-Platform Music**
+  Constant-memory streaming desktop downloads with quality presets (`Original`/`1080p`/`720p`/`480p`), Smart Downloads (next N unwatched + auto-delete watched), cross-platform Music on Desktop & Web, synced Lyrics viewer, and Instant Mix.
+- **TV & Living-Room Polish**
+  Per-modal focus restoration, *"Who's watching?"* household profile picker, idle ambient backdrop screensaver, Android TV auto refresh-rate switching (with Amlogic FRA settle guard), hardware media keys, Linux gamepad controls, `remuxplus://` & `remux://` deep links, live WebSocket sync, and origin-bound custom HTTP headers.
 
 ---
 
