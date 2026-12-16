@@ -13,6 +13,7 @@ mod skeleton;
 #[cfg(target_os = "android")]
 pub mod spinner_android;
 mod surface;
+pub mod themes;
 pub mod tokens;
 
 pub use button::{icon_button, text_button, Size, Variant, FOCUS_RING_ROOM};

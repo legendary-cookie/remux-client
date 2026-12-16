@@ -59,7 +59,9 @@ pub fn home() -> AnyElement {
                     .child(dynamic(move || {
                         let music = filters::music();
                         let types = filters::home_types();
-                        untracked(move || if music { view().into_element() } else { hero::hero(types, on_open).into_element() })
+                        // The hero can be turned off (Settings > Home).
+                        let show_hero = crate::settings::settings().show_home_hero;
+                        untracked(move || if music || !show_hero { view().into_element() } else { hero::hero(types, on_open).into_element() })
                     }))
                     .child(rows::rows(on_open))
                     .into_element()

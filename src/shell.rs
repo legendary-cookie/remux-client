@@ -45,6 +45,7 @@ fn route_page(route: &Route) -> AnyElement {
         Route::Collection { id, name } => library::collection(*id, name.clone()),
         Route::Favorites => library::favorites(),
         Route::Downloads => crate::pages::downloads::downloads(),
+        Route::HistoryAndStats => crate::pages::history_stats::history_and_stats(),
         Route::Playlists => library::playlists(),
         Route::Person { id, name } => library::person(*id, name.clone()),
         Route::Album { id, name } => music::album(*id, name.clone()),

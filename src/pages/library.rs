@@ -101,6 +101,9 @@ pub fn media() -> AnyElement {
                     if crate::downloads::available() {
                         banners.push(banner("Downloads".into(), None, Some(downloads_tint()), width, || nav::push(Route::Downloads)));
                     }
+                    // Watch history, viewing stats and recommendations (a Remux server answers them;
+                    // on a Jellyfin one the page says so).
+                    banners.push(banner("History & Stats".into(), None, Some(playlists_tint()), width, || nav::push(Route::HistoryAndStats)));
                     for library in libraries.into_iter().filter(|library| !library.live_tv) {
                         let picture = server.library_image_url(&library);
                         let (id, name) = (library.id, library.name.clone());

@@ -319,7 +319,8 @@ fn header(
         // Streaming service hubs (Netflix, Apple TV+, Disney+, etc.) on Remux servers.
         // Shown during browse, and also when a provider filter is active during search so users
         // can always see and clear the active tag filter.
-        .child(((!searching && !providers.is_empty()) || (searching && state.provider.is_some())).then(|| {
+        // The hubs are a setting (Settings > Home); an active provider filter still shows, to clear it.
+        .child(((crate::settings::settings().show_streaming_hubs && !searching && !providers.is_empty()) || (searching && state.provider.is_some())).then(|| {
             let active_provider = state.provider.clone();
             let shown_providers: Vec<WatchProvider> = if searching {
                 active_provider.clone().into_iter().collect()

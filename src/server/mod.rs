@@ -16,6 +16,10 @@ pub use jellyfin::{
     JellyfinServer, LyricLine, QuickConnectRequest, RemoteSubtitle, WatchProvider,
     active_lyric_index, provider_tag,
 };
+pub use jellyfin::{
+    format_watch_duration, is_unsupported, DailyActivity, GenreStat, RecommendationsResponse, RecommendedItem, ShowStat,
+    ViewingStats, WatchHistoryItem, WatchHistoryResponse,
+};
 
 /// What to fetch from the server. Doubles as the cache key.
 #[derive(Builder, Debug, Hash, Clone, PartialEq, Eq)]

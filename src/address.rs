@@ -220,11 +220,13 @@ pub fn parse_deep_link(uri: &str) -> Option<(Place, Vec<Route>)> {
     {
         return None;
     }
-    let prefix = trimmed.get(..8)?;
-    if !prefix.eq_ignore_ascii_case("remux://") {
+    let after_scheme = if trimmed.get(..12).is_some_and(|p| p.eq_ignore_ascii_case("remuxplus://")) {
+        &trimmed[12..]
+    } else if trimmed.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("remux://")) {
+        &trimmed[8..]
+    } else {
         return None;
-    }
-    let after_scheme = &trimmed[8..];
+    };
     // Strip optional query/fragment only after ensuring authority+path is cleanly separated.
     let authority_and_path = after_scheme
         .split(['?', '#'])
@@ -266,6 +268,7 @@ pub fn parse_deep_link(uri: &str) -> Option<(Place, Vec<Route>)> {
         ("live", ["guide"]) => Some((Place::LiveTv, vec![Route::LiveGuide])),
         ("downloads", []) => Some((Place::Media, vec![Route::Downloads])),
         ("favorites", []) => Some((Place::Media, vec![Route::Favorites])),
+        ("history", []) | ("stats", []) => Some((Place::Media, vec![Route::HistoryAndStats])),
         ("playlists", []) => Some((Place::Media, vec![Route::Playlists])),
         ("movie", [raw]) => parse_id(raw).map(|id| (Place::Home, vec![Route::MediaDetail { media_type: MediaType::Movie, id }])),
         ("series", [raw]) => parse_id(raw).map(|id| (Place::Home, vec![Route::MediaDetail { media_type: MediaType::Series, id }])),
@@ -313,6 +316,7 @@ pub fn format(place: Place, routes: &[Route]) -> String {
             Route::LiveGuide => "guide".into(),
             Route::Favorites => "favorites".into(),
             Route::Downloads => "downloads".into(),
+            Route::HistoryAndStats => "history".into(),
         });
     }
     format!("#/{}", parts.join("/"))
@@ -362,6 +366,7 @@ fn routes<'a>(mut parts: impl Iterator<Item = &'a str>) -> Vec<Route> {
             "guide" => Some(Route::LiveGuide),
             "favorites" => Some(Route::Favorites),
             "downloads" => Some(Route::Downloads),
+            "history" | "stats" => Some(Route::HistoryAndStats),
             _ => None,
         };
         match route {

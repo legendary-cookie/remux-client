@@ -17,7 +17,7 @@ use crate::media::{CardVariant, ImageType, Media, MediaType};
 pub fn card_size(variant: CardVariant) -> (f32, f32) {
     let landscape = variant == CardVariant::Landscape;
     let square = variant == CardVariant::Square;
-    let width = match (landscape, square, is_tv(), is_wide()) {
+    let base_width = match (landscape, square, is_tv(), is_wide()) {
         (true, _, true, _) => 288.0,
         (true, _, false, _) => 240.0,
         (_, true, true, _) => 208.0,
@@ -26,6 +26,7 @@ pub fn card_size(variant: CardVariant) -> (f32, f32) {
         (_, _, false, true) => 160.0,
         (_, _, false, false) => 104.0,
     };
+    let width = (base_width * crate::settings::settings().card_density.width_scale()).round();
     let height = if landscape {
         width * 9.0 / 16.0
     } else if square {

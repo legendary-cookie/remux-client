@@ -39,6 +39,14 @@ enum Page {
     MetadataLanguage,
     Layout,
     Screensaver,
+    Appearance,
+    ThemePreset,
+    AccentPreset,
+    FontFamily,
+    FontScale,
+    CornerStyle,
+    CardDensity,
+    HomeSections,
 }
 
 impl Page {
@@ -68,6 +76,14 @@ impl Page {
             Page::MetadataLanguage => "Titles and descriptions",
             Page::Layout => "Layout",
             Page::Screensaver => "Screensaver",
+            Page::Appearance => "Appearance & themes",
+            Page::ThemePreset => "Theme",
+            Page::AccentPreset => "Accent color",
+            Page::FontFamily => "Font family",
+            Page::FontScale => "Font size",
+            Page::CornerStyle => "Corner roundness",
+            Page::CardDensity => "Card density",
+            Page::HomeSections => "Home sections",
         }
     }
 }
@@ -153,6 +169,14 @@ fn page_of(page: Page) -> AnyElement {
             Page::MetadataLanguage => metadata_language_page().into_element(),
             Page::Layout => layout_page().into_element(),
             Page::Screensaver => screensaver_page().into_element(),
+            Page::Appearance => appearance_page().into_element(),
+            Page::ThemePreset => theme_preset_page().into_element(),
+            Page::AccentPreset => accent_preset_page().into_element(),
+            Page::FontFamily => font_family_page().into_element(),
+            Page::FontScale => font_scale_page().into_element(),
+            Page::CornerStyle => corner_style_page().into_element(),
+            Page::CardDensity => card_density_page().into_element(),
+            Page::HomeSections => home_sections_page().into_element(),
         })
         .into_element()
 }
@@ -191,6 +215,11 @@ fn main_page() -> impl IntoElement {
                 format!("Custom HTTP headers ({header_count})")
             };
             let rows = vec![
+                ui::menu_row(Some(Phosphor::Palette), format!("Appearance: {}", settings.theme_preset.label()), true, || go(Page::Appearance)),
+                ui::menu_row(Some(Phosphor::ClockCounterClockwise), "Watch history & stats", true, || {
+                    close();
+                    crate::nav::push(crate::nav::Route::HistoryAndStats);
+                }),
                 ui::menu_row(None, "Audio & subtitles", true, || go(Page::Languages)),
                 ui::menu_row(None, "Playback", true, || go(Page::Playback)),
                 ui::menu_row(None, "Library order", true, || go(Page::Libraries)),
@@ -237,7 +266,7 @@ fn main_page() -> impl IntoElement {
         }))
         // Which build this is, for whoever has to say.
         .child(
-            text(format!("Remux {} · NSH", crate::app_host::app_host().remux_version))
+            text(format!("Remux Plus {} · NSH", crate::app_host::app_host().remux_version))
                 .pt_2()
                 .text_center()
                 .text_size(px(13.0))
@@ -1080,4 +1109,169 @@ fn metadata_language_page() -> impl IntoElement {
             })
         }))
         .child(ui::menu_note("The language of titles, descriptions and genres. Titles come back in it as you open them again."))
+}
+
+fn appearance_page() -> impl IntoElement {
+    view()
+        .gap_3()
+        .child(dynamic(|| {
+            let s = crate::settings::settings();
+            ui::menu_group(vec![
+                ui::menu_row(Some(Phosphor::Palette), format!("Theme: {}", s.theme_preset.label()), true, || go(Page::ThemePreset)),
+                ui::menu_row(Some(Phosphor::PaintBrush), format!("Accent: {}", s.accent_preset.label()), true, || go(Page::AccentPreset)),
+                ui::menu_row(Some(Phosphor::TextAa), format!("Font: {}", s.font_family.label()), true, || go(Page::FontFamily)),
+                ui::menu_row(Some(Phosphor::TextT), format!("Font size: {}", s.font_scale.label()), true, || go(Page::FontScale)),
+                ui::menu_row(Some(Phosphor::CornersOut), format!("Corners: {}", s.corner_style.label()), true, || go(Page::CornerStyle)),
+                ui::menu_row(Some(Phosphor::SquaresFour), format!("Card density: {}", s.card_density.label()), true, || go(Page::CardDensity)),
+                ui::menu_row(Some(Phosphor::Rows), "Home screen sections", true, || go(Page::HomeSections)),
+            ])
+            .into_element()
+        }))
+        .child(ui::menu_note("Themes, accents, fonts, and corner radius apply immediately across every screen."))
+}
+
+fn theme_preset_page() -> impl IntoElement {
+    use crate::ui::themes::ThemePreset;
+    view().gap_3().child(dynamic(|| {
+        let current = crate::settings::settings().theme_preset;
+        ui::menu_group(
+            ThemePreset::ALL
+                .into_iter()
+                .map(|preset| {
+                    ui::menu_choice_checked(
+                        preset.label(),
+                        Some(preset.description().to_owned()),
+                        current == preset,
+                        move || {
+                            crate::settings::update(|s| s.theme_preset = preset);
+                        },
+                    )
+                })
+                .collect(),
+        )
+        .into_element()
+    }))
+}
+
+fn accent_preset_page() -> impl IntoElement {
+    use crate::ui::themes::AccentPreset;
+    view().gap_3().child(dynamic(|| {
+        let current = crate::settings::settings().accent_preset;
+        ui::menu_group(
+            AccentPreset::ALL
+                .into_iter()
+                .map(|accent| {
+                    ui::menu_choice_checked(accent.label(), None, current == accent, move || {
+                        crate::settings::update(|s| s.accent_preset = accent);
+                    })
+                })
+                .collect(),
+        )
+        .into_element()
+    }))
+}
+
+fn font_family_page() -> impl IntoElement {
+    use crate::ui::themes::FontFamily;
+    view().gap_3().child(dynamic(|| {
+        let current = crate::settings::settings().font_family;
+        ui::menu_group(
+            FontFamily::ALL
+                .into_iter()
+                .map(|family| {
+                    ui::menu_choice_checked(family.label(), None, current == family, move || {
+                        crate::settings::update(|s| s.font_family = family);
+                    })
+                })
+                .collect(),
+        )
+        .into_element()
+    }))
+}
+
+fn font_scale_page() -> impl IntoElement {
+    use crate::ui::themes::FontScale;
+    view().gap_3().child(dynamic(|| {
+        let current = crate::settings::settings().font_scale;
+        ui::menu_group(
+            FontScale::ALL
+                .into_iter()
+                .map(|scale| {
+                    ui::menu_choice_checked(scale.label(), None, current == scale, move || {
+                        crate::settings::update(|s| s.font_scale = scale);
+                    })
+                })
+                .collect(),
+        )
+        .into_element()
+    }))
+}
+
+fn corner_style_page() -> impl IntoElement {
+    use crate::ui::themes::CornerStyle;
+    view().gap_3().child(dynamic(|| {
+        let current = crate::settings::settings().corner_style;
+        ui::menu_group(
+            CornerStyle::ALL
+                .into_iter()
+                .map(|corner| {
+                    ui::menu_choice_checked(corner.label(), None, current == corner, move || {
+                        crate::settings::update(|s| s.corner_style = corner);
+                    })
+                })
+                .collect(),
+        )
+        .into_element()
+    }))
+}
+
+fn card_density_page() -> impl IntoElement {
+    use crate::ui::themes::CardDensity;
+    view().gap_3().child(dynamic(|| {
+        let current = crate::settings::settings().card_density;
+        ui::menu_group(
+            CardDensity::ALL
+                .into_iter()
+                .map(|density| {
+                    ui::menu_choice_checked(density.label(), None, current == density, move || {
+                        crate::settings::update(|s| s.card_density = density);
+                    })
+                })
+                .collect(),
+        )
+        .into_element()
+    }))
+}
+
+fn home_sections_page() -> impl IntoElement {
+    view()
+        .gap_3()
+        .child(ui::menu_group(vec![
+            ui::switch_row(
+                "Featured hero banner",
+                || crate::settings::settings().show_home_hero,
+                |on| crate::settings::update(|s| s.show_home_hero = on),
+            ),
+            ui::switch_row(
+                "Continue watching",
+                || crate::settings::settings().show_home_continue_watching,
+                |on| crate::settings::update(|s| s.show_home_continue_watching = on),
+            ),
+            ui::switch_row(
+                "Recommended for you",
+                || crate::settings::settings().show_home_recommendations,
+                |on| crate::settings::update(|s| s.show_home_recommendations = on),
+            ),
+            ui::switch_row(
+                "Watch history row",
+                || crate::settings::settings().show_home_watch_history,
+                |on| crate::settings::update(|s| s.show_home_watch_history = on),
+            ),
+            ui::switch_row(
+                "Streaming service hubs",
+                || crate::settings::settings().show_streaming_hubs,
+                |on| crate::settings::update(|s| s.show_streaming_hubs = on),
+            ),
+        ]))
+        .child(ui::menu_note("Customize which sections appear on Home and Discover, inspired by Moonfin and Jellyfin Home Screen Sections."))
 }

@@ -79,6 +79,276 @@ fn header_text(text: &str) -> String {
         .collect()
 }
 
+/// One title in the watch history (`GET /remux/users/{id}/history`).
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct WatchHistoryItem {
+    pub id: Uuid,
+    pub title: String,
+    /// `Movie`, `Episode`, `Audio`, …, as the server names the kind.
+    pub kind: String,
+    pub series_id: Option<Uuid>,
+    pub series_name: Option<String>,
+    pub season_number: Option<i32>,
+    pub episode_number: Option<i32>,
+    pub year: Option<i32>,
+    pub runtime_seconds: Option<i64>,
+    pub playback_position_seconds: i64,
+    pub progress_percent: f32,
+    pub play_count: i32,
+    pub completed: bool,
+    pub favorite: bool,
+    /// An ISO 8601 date and time.
+    pub last_played_at: Option<String>,
+}
+
+/// A page of the watch history, and how many titles it has in all.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct WatchHistoryResponse {
+    pub total_count: i64,
+    #[serde(default)]
+    pub items: Vec<WatchHistoryItem>,
+}
+
+/// What was watched of one genre.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct GenreStat {
+    pub name: String,
+    pub count: u64,
+    pub watch_seconds: u64,
+}
+
+/// What was watched of one show.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct ShowStat {
+    pub id: Uuid,
+    pub title: String,
+    pub episodes_watched: u64,
+    pub watch_seconds: u64,
+}
+
+/// What was watched on one day.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct DailyActivity {
+    /// `YYYY-MM-DD`.
+    pub date: String,
+    pub items_count: u64,
+    pub watch_minutes: u64,
+}
+
+/// The viewing statistics of the user (`GET /remux/users/{id}/stats`).
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct ViewingStats {
+    pub total_watch_seconds: u64,
+    pub movies_watched: u64,
+    pub episodes_watched: u64,
+    pub tracks_played: u64,
+    pub total_plays: u64,
+    pub in_progress_count: u64,
+    pub favorites_count: u64,
+    pub current_streak_days: u32,
+    pub longest_streak_days: u32,
+    #[serde(default)]
+    pub top_genres: Vec<GenreStat>,
+    #[serde(default)]
+    pub most_watched_shows: Vec<ShowStat>,
+    #[serde(default)]
+    pub activity_by_day: Vec<DailyActivity>,
+}
+
+/// A title the server recommends, and why.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct RecommendedItem {
+    pub id: Uuid,
+    pub title: String,
+    pub kind: String,
+    pub year: Option<i32>,
+    pub rating: Option<f64>,
+    #[serde(default)]
+    pub genres: Vec<String>,
+    pub match_reason: String,
+    pub score: f64,
+}
+
+/// The recommendations (`GET /remux/users/{id}/recommendations`), with what they come from.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct RecommendationsResponse {
+    pub reason: String,
+    #[serde(default)]
+    pub top_genres: Vec<String>,
+    #[serde(default)]
+    pub items: Vec<RecommendedItem>,
+}
+
+/// A time watched as a person says it: `0m`, `42m`, `3h 15m`; from a hundred hours on the hours
+/// only (`124h`), as minutes no longer say anything there.
+pub fn format_watch_duration(seconds: u64) -> String {
+    let minutes = seconds / 60;
+    let (hours, minutes) = (minutes / 60, minutes % 60);
+    match (hours, minutes) {
+        (0, minutes) => format!("{minutes}m"),
+        (hours, _) if hours >= 100 => format!("{hours}h"),
+        (hours, 0) => format!("{hours}h"),
+        (hours, minutes) => format!("{hours}h {minutes}m"),
+    }
+}
+
+/// Whether the server has no such page (a plain Jellyfin server, or a Remux one without it), as
+/// against one that failed: the first is told as unavailable, the second as an error.
+pub fn is_unsupported(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<sdks::ApiError>(),
+        Some(sdks::ApiError::Http { status: 401 | 403 | 404 | 405, .. }) | Some(sdks::ApiError::Unauthorized)
+    )
+}
+
+/// `GET /remux/users/{id}/history`.
+#[derive(Clone)]
+struct GetWatchHistory {
+    user_id: Uuid,
+    limit: u32,
+    offset: u32,
+}
+
+impl Endpoint for GetWatchHistory {
+    type Output = WatchHistoryResponse;
+
+    fn path(&self) -> String {
+        format!("/remux/users/{}/history", self.user_id)
+    }
+
+    fn query_params(&self) -> impl serde::Serialize + '_ {
+        #[derive(serde::Serialize)]
+        struct Query {
+            limit: u32,
+            offset: u32,
+        }
+        Query { limit: self.limit, offset: self.offset }
+    }
+}
+
+/// `GET /remux/users/{id}/stats`.
+#[derive(Clone)]
+struct GetViewingStats {
+    user_id: Uuid,
+    days: u32,
+}
+
+impl Endpoint for GetViewingStats {
+    type Output = ViewingStats;
+
+    fn path(&self) -> String {
+        format!("/remux/users/{}/stats", self.user_id)
+    }
+
+    fn query_params(&self) -> impl serde::Serialize + '_ {
+        #[derive(serde::Serialize)]
+        struct Query {
+            days: u32,
+        }
+        Query { days: self.days }
+    }
+}
+
+/// `GET /remux/users/{id}/recommendations`.
+#[derive(Clone)]
+struct GetRecommendations {
+    user_id: Uuid,
+    limit: u32,
+}
+
+impl Endpoint for GetRecommendations {
+    type Output = RecommendationsResponse;
+
+    fn path(&self) -> String {
+        format!("/remux/users/{}/recommendations", self.user_id)
+    }
+
+    fn query_params(&self) -> impl serde::Serialize + '_ {
+        #[derive(serde::Serialize)]
+        struct Query {
+            limit: u32,
+        }
+        Query { limit: self.limit }
+    }
+}
+
+#[cfg(test)]
+mod history_tests {
+    use super::*;
+
+    #[test]
+    fn duration_reads_as_a_person_says_it() {
+        assert_eq!(format_watch_duration(0), "0m");
+        assert_eq!(format_watch_duration(59), "0m");
+        assert_eq!(format_watch_duration(42 * 60), "42m");
+        assert_eq!(format_watch_duration(3600), "1h");
+        assert_eq!(format_watch_duration(3 * 3600 + 15 * 60), "3h 15m");
+        assert_eq!(format_watch_duration(124 * 3600), "124h");
+        assert_eq!(format_watch_duration(124 * 3600 + 30 * 60), "124h");
+    }
+
+    #[test]
+    fn history_page_reads_with_and_without_optional_fields() {
+        let json = r#"{"TotalCount":2,"Items":[
+            {"Id":"11111111-1111-1111-1111-111111111111","Title":"Pilot","Kind":"Episode",
+             "SeriesId":"22222222-2222-2222-2222-222222222222","SeriesName":"Show","SeasonNumber":1,
+             "EpisodeNumber":2,"Year":2020,"RuntimeSeconds":2700,"PlaybackPositionSeconds":900,
+             "ProgressPercent":33.3,"PlayCount":1,"Completed":false,"Favorite":true,
+             "LastPlayedAt":"2026-12-01T20:15:00Z"},
+            {"Id":"33333333-3333-3333-3333-333333333333","Title":"Film","Kind":"Movie",
+             "PlaybackPositionSeconds":0,"ProgressPercent":100.0,"PlayCount":3,"Completed":true,
+             "Favorite":false}]}"#;
+        let page: WatchHistoryResponse = serde_json::from_str(json).unwrap();
+        assert_eq!(page.total_count, 2);
+        assert_eq!(page.items.len(), 2);
+        assert_eq!(page.items[0].season_number, Some(1));
+        assert_eq!(page.items[0].episode_number, Some(2));
+        assert!(page.items[0].favorite);
+        assert_eq!(page.items[1].series_id, None);
+        assert_eq!(page.items[1].last_played_at, None);
+        assert!(page.items[1].completed);
+    }
+
+    #[test]
+    fn stats_read_and_lists_may_be_missing() {
+        let json = r#"{"TotalWatchSeconds":7200,"MoviesWatched":3,"EpisodesWatched":10,"TracksPlayed":0,
+            "TotalPlays":14,"InProgressCount":2,"FavoritesCount":5,"CurrentStreakDays":4,"LongestStreakDays":9,
+            "TopGenres":[{"Name":"Drama","Count":6,"WatchSeconds":3600}],
+            "MostWatchedShows":[{"Id":"22222222-2222-2222-2222-222222222222","Title":"Show","EpisodesWatched":8,"WatchSeconds":21600}],
+            "ActivityByDay":[{"Date":"2026-12-01","ItemsCount":2,"WatchMinutes":95}]}"#;
+        let stats: ViewingStats = serde_json::from_str(json).unwrap();
+        assert_eq!(stats.current_streak_days, 4);
+        assert_eq!(stats.longest_streak_days, 9);
+        assert_eq!(stats.top_genres[0].name, "Drama");
+        assert_eq!(stats.most_watched_shows[0].episodes_watched, 8);
+        assert_eq!(stats.activity_by_day[0].watch_minutes, 95);
+
+        let bare = r#"{"TotalWatchSeconds":0,"MoviesWatched":0,"EpisodesWatched":0,"TracksPlayed":0,
+            "TotalPlays":0,"InProgressCount":0,"FavoritesCount":0,"CurrentStreakDays":0,"LongestStreakDays":0}"#;
+        let stats: ViewingStats = serde_json::from_str(bare).unwrap();
+        assert!(stats.top_genres.is_empty() && stats.most_watched_shows.is_empty() && stats.activity_by_day.is_empty());
+    }
+
+    #[test]
+    fn recommendations_read() {
+        let json = r#"{"Reason":"Because you watch Drama","TopGenres":["Drama"],"Items":[
+            {"Id":"44444444-4444-4444-4444-444444444444","Title":"Next","Kind":"Movie","Year":2019,
+             "Rating":7.8,"Genres":["Drama"],"MatchReason":"Drama","Score":0.92}]}"#;
+        let recommendations: RecommendationsResponse = serde_json::from_str(json).unwrap();
+        assert_eq!(recommendations.reason, "Because you watch Drama");
+        assert_eq!(recommendations.items[0].rating, Some(7.8));
+        assert_eq!(recommendations.items[0].genres, vec!["Drama".to_string()]);
+    }
+}
+
 /// A streaming watch provider returned by Remux (`GET /remux/watch-providers`) or derived from
 /// `provider:<Name>` item tags.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -807,6 +1077,23 @@ impl JellyfinServer {
             .and_then(|res| res.tags)
             .unwrap_or_default();
         Ok(merge_watch_providers(api_items, filter_tags))
+    }
+
+    /// The titles this user watched, the latest first (`GET /remux/users/{id}/history`). A server
+    /// that is not a Remux one answers an error (`is_unsupported`).
+    pub async fn get_watch_history(&self, limit: u32, offset: u32) -> Result<WatchHistoryResponse> {
+        Ok(self.client.execute(GetWatchHistory { user_id: self.user_id, limit, offset }).await?)
+    }
+
+    /// What this user watched in the last `days` days, or in all with 0 (`GET
+    /// /remux/users/{id}/stats`).
+    pub async fn get_viewing_stats(&self, days: u32) -> Result<ViewingStats> {
+        Ok(self.client.execute(GetViewingStats { user_id: self.user_id, days }).await?)
+    }
+
+    /// Titles to watch next, by what this user watched (`GET /remux/users/{id}/recommendations`).
+    pub async fn get_recommendations(&self, limit: u32) -> Result<RecommendationsResponse> {
+        Ok(self.client.execute(GetRecommendations { user_id: self.user_id, limit }).await?)
     }
 
     /// An item with everything its detail page shows, which lists leave out: the cast and crew

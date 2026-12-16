@@ -1,13 +1,13 @@
 {
-  "name": "Remux",
-  "id": "com.github.remux",
-  "version": "0.1.0",
+  "name": "Remux Plus",
+  "id": "com.github.remuxplus",
+  "version": "0.2.0",
   "build": 1,
   "rust": ".",
   "root": "App",
   "appearance": "dark",
   "theme": "theme.json",
-  "schemes": ["remux"],
+  "schemes": ["remuxplus", "remux"],
   "android": {
     "usesCleartextTraffic": true,
     "libraries": [
@@ -48,7 +48,7 @@
   "icon": {
     "android": {
       "foreground": "icons/icon-foreground.png",
-      "background": "#254029"
+      "background": "#28462e"
     },
     "ios": "icons/icon.png",
     "macos": "icons/icon.png",

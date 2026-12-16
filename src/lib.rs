@@ -116,8 +116,14 @@ pub fn App() -> impl IntoElement {
             }
         }
     });
+    // Apply the user's Remux Plus theme, accent color, font family, and corner radius live.
+    effect(move || {
+        let s = settings::settings();
+        ui::themes::apply(&s);
+    });
     let content = move || {
         view()
+            .text_size(move || px(16.0 * settings::settings().font_scale.factor()))
             .flex_1()
             .bg(theme().background)
             .text_color(theme().foreground)

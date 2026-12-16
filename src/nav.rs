@@ -50,6 +50,8 @@ pub enum Route {
     Favorites,
     /// What is downloaded to the device.
     Downloads,
+    /// Watch history, viewing stats and recommendations (Remux Plus servers).
+    HistoryAndStats,
     Library { id: Uuid, name: String },
 }
 
@@ -68,6 +70,7 @@ impl Route {
             Route::LiveGuide => "live/guide".into(),
             Route::Favorites => "favorites".into(),
             Route::Downloads => "downloads".into(),
+            Route::HistoryAndStats => "history-stats".into(),
             Route::Library { id, .. } => format!("library/{id}"),
         }
     }
@@ -87,6 +90,7 @@ impl Route {
             Route::LiveGuide => "Guide".into(),
             Route::Favorites => "Favorites".into(),
             Route::Downloads => "Downloads".into(),
+            Route::HistoryAndStats => "Watch history & stats".into(),
         }
     }
 }

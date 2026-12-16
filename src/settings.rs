@@ -75,6 +75,39 @@ pub struct Settings {
     /// Number of upcoming unwatched episodes to automatically download after finishing an episode (`0` = off).
     #[serde(default)]
     pub smart_download_next_episodes: u32,
+    /// Active UI color theme preset (applied live via NSH design tokens).
+    #[serde(default)]
+    pub theme_preset: crate::ui::themes::ThemePreset,
+    /// Optional accent color override layered over [`Self::theme_preset`].
+    #[serde(default)]
+    pub accent_preset: crate::ui::themes::AccentPreset,
+    /// UI font family applied to `--font-sans`.
+    #[serde(default)]
+    pub font_family: crate::ui::themes::FontFamily,
+    /// Global UI font size multiplier.
+    #[serde(default)]
+    pub font_scale: crate::ui::themes::FontScale,
+    /// Corner radius style applied to `--radius`.
+    #[serde(default)]
+    pub corner_style: crate::ui::themes::CornerStyle,
+    /// Poster card density in grids and shelves.
+    #[serde(default)]
+    pub card_density: crate::ui::themes::CardDensity,
+    /// Moonfin / Home Screen Sections: show the featured hero banner on Home.
+    #[serde(default = "default_true")]
+    pub show_home_hero: bool,
+    /// Moonfin / Home Screen Sections: show the "Recommended for You" row on Home.
+    #[serde(default = "default_true")]
+    pub show_home_recommendations: bool,
+    /// Moonfin / Home Screen Sections: show the "Watch History" row on Home.
+    #[serde(default = "default_true")]
+    pub show_home_watch_history: bool,
+    /// Moonfin / Home Screen Sections: show "Continue Watching" on Home.
+    #[serde(default = "default_true")]
+    pub show_home_continue_watching: bool,
+    /// Show Streaming Service Hubs on Discover.
+    #[serde(default = "default_true")]
+    pub show_streaming_hubs: bool,
 }
 
 impl Default for Settings {
@@ -104,6 +137,17 @@ impl Default for Settings {
             download_quality: DownloadQuality::default(),
             auto_delete_watched_downloads: false,
             smart_download_next_episodes: 0,
+            theme_preset: crate::ui::themes::ThemePreset::default(),
+            accent_preset: crate::ui::themes::AccentPreset::default(),
+            font_family: crate::ui::themes::FontFamily::default(),
+            font_scale: crate::ui::themes::FontScale::default(),
+            corner_style: crate::ui::themes::CornerStyle::default(),
+            card_density: crate::ui::themes::CardDensity::default(),
+            show_home_hero: true,
+            show_home_recommendations: true,
+            show_home_watch_history: true,
+            show_home_continue_watching: true,
+            show_streaming_hubs: true,
         }
     }
 }
