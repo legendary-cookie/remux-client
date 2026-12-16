@@ -28,6 +28,22 @@
 - **TV & Living-Room Polish**
   Per-modal focus restoration, *"Who's watching?"* household profile picker, idle ambient backdrop screensaver, Android TV auto refresh-rate switching (with Amlogic FRA settle guard), hardware media keys, Linux gamepad controls, `remuxplus://` & `remux://` deep links, live WebSocket sync, and origin-bound custom HTTP headers.
 
+## Remux Client vs Remux Plus Client
+
+| Feature | Upstream `remux-client` | `remux-plus-client` |
+| --- | --- | --- |
+| **Themes & Typography** | Fixed single dark theme & system font | **7 live themes** (incl. Cinema Emerald, Obsidian OLED, Daylight Light), **7 accents**, **5 font families**, **4 font sizes** (`90%`–`125%`), **4 corner styles**, **3 card densities** |
+| **Home & Discover Layout** | Fixed rows | **Customizable Home/Discover sections** (toggle Hero, Continue Watching, Recommendations, Watch History, Streaming Hubs) |
+| **Watch History, Stats & Recommendations** | Not included | **Full History & Stats hub** (watch time, streaks, top genres, 14-day activity chart, most-watched shows, chronological history, personalized recommendations) + Home rows |
+| **Stream Picker & Failover** | Plain-text source list; manual retry only | **Structured quality/audio/cache badges**, dynamic filter chips, **Auto-play best**, **Binge Stream Continuity**, **automatic stream failover** |
+| **Audio & Subtitles** | Audio switch forces transcode; no online subtitle search | **In-place Direct Play switching**, per-series track memory, **raw `.ass` on desktop `mpv`**, **in-player Remote Subtitle Search & Download** |
+| **Player HUD & Controls** | Basic seek bar | **Buffered seek bar**, **Stats for Nerds (`i`)**, **Aspect Modes (`z`)**, **Chapters & Trickplay preview**, **Auto-Skip**, configurable seek step, **double-tap seek**, **`2×` boost**, **Shortcuts (`?`)**, external player handoff |
+| **Windows Desktop** | No working player | **Native `libmpv` Direct2D renderer** (`ID2D1Bitmap1`) + allow-listed `mpv.conf` + SHA-256 pinned `libmpv-2.dll` |
+| **Music & Lyrics** | Android-only | **Android, Desktop (Windows/Linux `libmpv`), and Web (`<audio>` + Shaka)** + **synced Lyrics** + **Instant Mix** |
+| **Downloads** | Android phone only | **Cross-platform Desktop Downloads 2.0**, quality presets (`Original`/`1080p`/`720p`/`480p`), **Smart Downloads** (next N + auto-delete watched) |
+| **Watch Together** | Not included | **Native SyncPlay rooms** (create/join/leave, live WS sync, drift projection) |
+| **TV & Live Sync** | Basic D-pad; polling only | **Modal focus stack**, **Profile picker**, **Ambient screensaver**, **Android TV FRA settle guard**, **Linux gamepad**, **`remuxplus://` deep links**, **live WebSocket sync**, **custom HTTP headers** |
+
 ---
 
 ## Screenshots
