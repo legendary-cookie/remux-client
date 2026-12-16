@@ -612,6 +612,7 @@ fn native_loop(
 fn start_web(ws_url: String, ws_session: SyncSession) {
     use std::cell::{Cell, RefCell};
     use std::rc::Rc;
+    use futures::StreamExt;
     use wasm_bindgen::JsCast;
     use wasm_bindgen::closure::Closure;
 
@@ -670,11 +671,10 @@ fn start_web(ws_url: String, ws_session: SyncSession) {
                 sent_open.set(nsh_core::time::unix_ms());
             });
 
+            let (tx, mut rx) = futures::channel::mpsc::unbounded::<ServerEvent>();
             let ws_msg = ws.clone();
             let ka_msg = keepalive_secs.clone();
             let sent_msg = last_sent_ms.clone();
-            let owner_msg = owner;
-            let session_msg = ws_session.clone();
             let on_message = Closure::<dyn FnMut(web_sys::MessageEvent)>::new(move |event: web_sys::MessageEvent| {
                 let Some(text) = event.data().as_string() else {
                     return;
@@ -693,9 +693,10 @@ fn start_web(ws_url: String, ws_session: SyncSession) {
                             }
                         }
                         other => {
-                            if owner_msg.is_live() {
-                                owner_msg.run(|| dispatch_event(&session_msg, other));
-                            }
+                            // Never touch `nsh_core` reactive signals directly inside a
+                            // browser JS callback (where the reactive runtime TLS is unset);
+                            // forward into the `spawn` loop running on the NSH runtime.
+                            let _ = tx.unbounded_send(other);
                         }
                     }
                 }
@@ -725,7 +726,26 @@ fn start_web(ws_url: String, ws_session: SyncSession) {
             });
 
             while alive.get() && owner.is_live() && !closed_flag.get() {
-                timer(Duration::from_secs(1)).await;
+                let tick = timer(Duration::from_secs(1));
+                futures::pin_mut!(tick);
+                let next_ev = rx.next();
+                futures::pin_mut!(next_ev);
+                match futures::future::select(next_ev, tick).await {
+                    futures::future::Either::Left((Some(ev), _)) => {
+                        if alive.get() && owner.is_live() {
+                            owner.run(|| dispatch_event(&ws_session, ev));
+                        }
+                        while let Ok(ev) = rx.try_recv() {
+                            if alive.get() && owner.is_live() {
+                                owner.run(|| dispatch_event(&ws_session, ev));
+                            }
+                        }
+                    }
+                    futures::future::Either::Left((None, _)) => {
+                        closed_flag.set(true);
+                    }
+                    futures::future::Either::Right(_) => {}
+                }
                 if opened.get() {
                     attempt = 0;
                     let elapsed_ms = (nsh_core::time::unix_ms() - last_sent_ms.get()).max(0.0);

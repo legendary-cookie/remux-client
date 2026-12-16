@@ -3306,12 +3306,7 @@ fn sync_room_sheet(
             let list_body: AnyElement = match (groups_res.get(), groups_res.error()) {
                 (_, Some(err)) => ui::menu_note(err).into_element(),
                 (Some(groups), _) if groups.is_empty() => {
-                    let note = if crate::account::is_remux() {
-                        sync_room::SYNC_PLAY_UNAVAILABLE_MSG
-                    } else {
-                        "No active Watch Together rooms yet. Create one below to watch in sync."
-                    };
-                    ui::menu_note(note).into_element()
+                    ui::menu_note("No active Watch Together rooms yet. Create one below to watch in sync.").into_element()
                 }
                 (Some(groups), _) => {
                     let join_srv = srv.clone();
